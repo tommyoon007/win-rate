@@ -318,6 +318,25 @@ def build_prophet_section(sectors_doc, history_doc):
         if d:
             weather_by_date[d] = {sid: v.get("weather_score") for sid, v in (rec.get("sectors") or {}).items()
                                   if isinstance(v, dict)}
+    # 뉴스 vs 주가 괴리 신호 (예언자 forecast_history 섹터 스냅샷의 divergence.flag)
+    divergence_by_date: dict[str, dict] = {}
+    for rec in records:
+        d = rec.get("data_asof")
+        if not d:
+            continue
+        dm = {}
+        for sid, cell in (rec.get("sectors") or {}).items():
+            if not isinstance(cell, dict):
+                continue
+            dv = cell.get("divergence")
+            if isinstance(dv, dict) and dv.get("flag"):
+                dm[sid] = dv.get("flag")
+        if not dm and isinstance(rec.get("divergence"), dict):
+            for sid in rec["divergence"].get("accumulation") or []:
+                dm[sid] = "accumulation"
+            for sid in rec["divergence"].get("distribution") or []:
+                dm[sid] = "distribution"
+        divergence_by_date[d] = dm
 
     rows = []
     forecast_count = 0
@@ -330,6 +349,9 @@ def build_prophet_section(sectors_doc, history_doc):
             forecast_count += 1
             d = cell.get("direction") or "보합"
             info = sec_meta.get(sid) or {}
+            dflag = None
+            if isinstance(cell.get("divergence"), dict):
+                dflag = cell["divergence"].get("flag")
             row = {
                 "app": "prophet", "appLabel": "예언자",
                 "symbol": info.get("name") or sid, "displayName": (info.get("icon") or "") + " " + (info.get("name") or sid),
@@ -340,6 +362,8 @@ def build_prophet_section(sectors_doc, history_doc):
                 "price": r(cell.get("price"), 2), "weather": r(cell.get("weather_score"), 1),
                 "retPct": None, "brier": None, "hit": None,
                 "gradedDate": None, "snapshotAt": rec.get("recorded_at"),
+                "divergenceFlag": dflag,
+                "divergenceLabel": ("바닥 매집 의심" if dflag == "accumulation" else "고점 물량 소화 주의" if dflag == "distribution" else None),
                 "note": f"{PROPHET_HORIZON}거래일 뒤 가격이 " + ("±1% 밖이면 상향/하향 적중, 안이면 보합 적중" if d != "보합" else "±1% 안이면 보합 적중"),
             }
             if later:
@@ -365,6 +389,23 @@ def build_prophet_section(sectors_doc, history_doc):
     sunny = [s for s in sectors if (s.get("weather") or 0) >= 61]
     cloudy = [s for s in sectors if s.get("weather") is not None and s["weather"] <= 40]
 
+    # 뉴스/주가 괴리 신호 추적 — 기록된 괴리 섹터의 3거래일 방향 적중을 따로 집계(표본 부족 시 표본 축적 중)
+    def _div_block(flag=None):
+        rs = [x for x in rows if x.get("divergenceFlag") and (flag is None or x["divergenceFlag"] == flag)]
+        gs = [x for x in rs if x["status"] in ("hit", "miss")]
+        hs = sum(1 for x in gs if x.get("hit"))
+        ok = len(gs) >= MIN_SAMPLE
+        return {"tracked": len(rs), "graded": len(gs), "hits": hs, "pct": pct_of(hs, len(gs)),
+                "sampleOk": ok, "status": "ok" if ok else "accumulating",
+                "statusText": (f"{pct_of(hs, len(gs))}% · {hs}/{len(gs)}" if ok else f"표본 축적 중({len(rs)}건)")}
+    div_payload = _div_block()
+    div_payload["accumulation"] = _div_block("accumulation")
+    div_payload["distribution"] = _div_block("distribution")
+    div_payload["rule"] = ("예언자 섹터의 뉴스 vs 주가 괴리 신호(🟢 바닥 매집 의심 = 악재 속 주가 버팀 / 🔴 고점 물량 소화 주의 = 호재 속 주가 둔화)가 "
+                           "기록된 스냅샷이 3거래일 뒤 방향을 맞혔는지 따로 채점합니다. 채점 표본이 10건 미만이면 '표본 축적 중'으로 표시하며 수치를 지어내지 않습니다.")
+    div_payload["note"] = ("forecast_history 스냅샷에 괴리 신호가 쌓이는 대로 자동 채점됩니다."
+                           if div_payload["graded"] < MIN_SAMPLE else None)
+
     payload = {
         "key": "prophet", "name": "예언자", "emoji": "🔮", "url": APP_URLS["prophet"],
         "updatedAt": meta.get("updated_at"), "updatedAtKst": meta.get("updated_at_kst") or to_kst(meta.get("updated_at")),
@@ -380,10 +421,11 @@ def build_prophet_section(sectors_doc, history_doc):
         "sunnyCount": len(sunny), "cloudyCount": len(cloudy),
         "sunnySectors": [{"id": s["id"], "name": s["name"], "icon": s["icon"], "weather": s["weather"]} for s in sunny],
         "sectors": sectors,
+        "divergence": div_payload,
         "gradingRule": f"예언자 forecast_history.json 의 일일 스냅샷을 {PROPHET_HORIZON}거래일 뒤 스냅샷과 비교 — 상향은 +{NEUTRAL_BAND_PCT}% 이상, 하향은 −{NEUTRAL_BAND_PCT}% 이하, 보합은 그 안이면 적중. 누적 건수 = 스냅샷 일수 × 15섹터.",
         "note": ("아직 스냅샷이 1일분뿐이라 방향 채점 표본이 쌓이는 중입니다." if len(records) < PROPHET_HORIZON + 1 else None),
     }
-    return payload, rows, weather_by_date
+    return payload, rows, weather_by_date, divergence_by_date
 
 
 # ---------------------------------------------------------------------------
@@ -413,7 +455,7 @@ def sector_for(market, symbol, alias):
     return alias.get(sym)
 
 
-def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta):
+def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date=None):
     preds = [p for p in (pred_doc or {}).get("predictions") or [] if isinstance(p, dict)]
     for p in preds:
         mc = p.get("macroContext") or {}
@@ -435,6 +477,21 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
         p["_top"] = top_key
         p["_tops"] = tops
         p["_probs"] = probs
+        # --- 2026-12-20 신규 교차 신호 ---
+        # ⚠️ VIX 백워데이션 브레이크: vixTermStructure.backwardation 우선, 없으면 기록된 vixRatio ≥ 1.0 으로 판정
+        vts = p.get("vixTermStructure")
+        if isinstance(vts, dict) and vts.get("backwardation") is not None:
+            p["_vix_back"] = bool(vts.get("backwardation"))
+        else:
+            p["_vix_back"] = bool(p.get("vixRatio") is not None and float(p.get("vixRatio")) >= 1.0)
+        # 🧱 VPOC + 옵션벽 합류(콘크리트 지지/저항)
+        conf = ((p.get("vpoc") or {}).get("confluence") or {}) if isinstance(p.get("vpoc"), dict) else {}
+        p["_vpoc_support"] = bool(conf.get("support"))
+        p["_vpoc_resist"] = bool(conf.get("resistance"))
+        p["_vpoc_conf"] = bool(conf.get("support") or conf.get("resistance"))
+        p["_vpoc_label"] = conf.get("label")
+        # 📰↔📈 뉴스/주가 괴리 (예언자 섹터 스냅샷)
+        p["_divergence"] = ((divergence_by_date or {}).get(p.get("asOf")) or {}).get(sid) if sid else None
 
     def row_for(p, h):
         sc = (p.get("scores") or {}).get(str(h))
@@ -452,7 +509,10 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
             "context": {"crash": p["_crash"], "crashBand": p["_crashBand"], "sector": p["_sector"],
                         "sectorName": (sec_meta.get(p["_sector"]) or {}).get("name"),
                         "sectorIcon": (sec_meta.get(p["_sector"]) or {}).get("icon"),
-                        "weather": p["_weather"]},
+                        "weather": p["_weather"],
+                        "vixBackwardation": bool(p.get("_vix_back")),
+                        "vpocLabel": p.get("_vpoc_label") if p.get("_vpoc_conf") else None,
+                        "divergence": p.get("_divergence")},
         }
         if sc:
             base.update({
@@ -514,6 +574,13 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
         "avgPcr": r(sum(p["pcr"] for p in latest if p.get("pcr") is not None) / max(1, sum(1 for p in latest if p.get("pcr") is not None)), 2),
         "vix": r(next((p.get("vix") for p in latest if p.get("vix") is not None), None), 2),
         "avgCrash": r(sum(p["_crash"] for p in latest if p["_crash"] is not None) / max(1, sum(1 for p in latest if p["_crash"] is not None)), 1),
+        "vixBackwardation": sum(1 for p in latest if p.get("_vix_back")),
+        "vixBackwardationKnown": sum(1 for p in latest if isinstance(p.get("vixTermStructure"), dict) or p.get("vixRatio") is not None),
+        "vpocConfluence": (sum(1 for p in latest if p.get("_vpoc_conf")) if any(isinstance(p.get("vpoc"), dict) for p in latest) else None),
+        "vpocKnown": sum(1 for p in latest if isinstance(p.get("vpoc"), dict)),
+        "vpocSupport": sum(1 for p in latest if p.get("_vpoc_support")),
+        "vpocResist": sum(1 for p in latest if p.get("_vpoc_resist")),
+        "divergence": sum(1 for p in latest if p.get("_divergence")),
     }
 
     graded_preds = sum(1 for p in preds if (p.get("scores") or {}).get("3") or (p.get("scores") or {}).get("5"))
@@ -604,6 +671,19 @@ def combo_defs():
              apps=["derivatives"], signalCount=2,
              test=lambda p: (p.get("_pw_dist") is not None and p["_pw_dist"] <= PUT_WALL_SUPPORT_PCT
                              and (p.get("dteDays") or 0) >= 3)),
+        # --- 2026-12-20 신규 교차 신호 3종 (표본이 0건이어도 '표본 축적 중'으로 항상 노출) ---
+        dict(id="vix_backwardation", label="VIX 백워데이션 브레이크", group="macro",
+             detail="VIX > VIX3M (단기 패닉 역전 ≥ 1.0) · 상방 확률 억제",
+             apps=["derivatives"], signalCount=1, keepEmpty=True,
+             test=lambda p: bool(p.get("_vix_back"))),
+        dict(id="vpoc_wall_confluence", label="VPOC + 옵션벽 합류", group="option",
+             detail="현물 매물대 VPOC가 풋/콜 벽과 1% 안 겹침(콘크리트 지지/저항)",
+             apps=["derivatives"], signalCount=2, keepEmpty=True,
+             test=lambda p: bool(p.get("_vpoc_conf"))),
+        dict(id="news_price_divergence", label="뉴스/주가 괴리", group="macro",
+             detail="예언자 섹터 뉴스와 주가 엇갈림 (바닥 매집·고점 물량 소화)",
+             apps=["prophet", "derivatives"], signalCount=2, keepEmpty=True,
+             test=lambda p: bool(p.get("_divergence"))),
     ]
 
 
@@ -611,7 +691,7 @@ def build_combos(preds, baseline_pct):
     combos = []
     for spec in combo_defs():
         rows = [p for p in preds if spec["test"](p)]
-        if not rows:
+        if not rows and not spec.get("keepEmpty"):
             continue
         h3, h5, pooled = stat_block(rows, 3), stat_block(rows, 5), pooled_block(rows)
         sample_ok = pooled["n"] >= MIN_SAMPLE and pooled["pct"] is not None
@@ -850,12 +930,12 @@ def main():
     mnav_doc = fetched.get("mnav") or {}
 
     crash_section, crash_by_date, band_by_date = build_crash_section(crash_doc, sectors_doc)
-    prophet_section, prophet_rows, weather_by_date = build_prophet_section(sectors_doc, history_doc)
+    prophet_section, prophet_rows, weather_by_date, divergence_by_date = build_prophet_section(sectors_doc, history_doc)
     alias = build_alias(sectors_doc)
     sec_meta = {s["id"]: s for s in prophet_section["sectors"]}
     (deriv_section, dr_rows, symbols, preds,
      overall_h3, overall_h5, overall_pooled) = build_derivatives_section(
-        pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta)
+        pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date)
 
     baseline_pct = overall_pooled.get("pct")
     combos = build_combos(preds, baseline_pct)
@@ -925,6 +1005,8 @@ def main():
     print(f"  h5 {overall_h5['hits']}/{overall_h5['n']} ({overall_h5['pct']}%) Brier {overall_h5['meanBrier']}")
     print(f"  종합 {overall_pooled['hits']}/{overall_pooled['n']} ({overall_pooled['pct']}%) Brier {overall_pooled['meanBrier']} (균등 추측 기준 0.6667)")
     print(f"예언자: 스냅샷 {prophet_section['historyRecords']}일 × {prophet_section['sectorCount']}섹터 = {prophet_section['forecastCount']}건 · 채점 {prophet_section['graded']}건 · 방향 {prophet_section['directionCounts']}")
+    dvp = prophet_section.get("divergence") or {}
+    print(f"  뉴스/주가 괴리: 추적 {dvp.get('tracked', 0)}건 (🟢 바닥 매집 {dvp.get('accumulation', {}).get('tracked', 0)} · 🔴 고점 물량 {dvp.get('distribution', {}).get('tracked', 0)}) · 채점 {dvp.get('graded', 0)}건 → {dvp.get('statusText')}")
     print(f"크래시: {crash_section['score']} ({crash_section['bandLabel']}·{crash_section['statusText']}) · VIX {crash_section['vix']} · 6거래일 변화 {crash_section['change']}")
     print(f"종목 성적표: {len(symbols)}종목 · 최근 채점/대기 행 {len(recent)}개")
     if daily_trend:

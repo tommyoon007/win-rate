@@ -167,7 +167,7 @@
       /* 예언자 */
       '<div class="app-card">',
       '  <div class="app-top"><div class="app-name">🔮 예언자</div><a class="app-link" href="' + esc(pr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
-      '  <div class="app-sub">15개 글로벌 섹터 기상·기대수익률 · ' + esc(pr.updatedAtKst || '—') + ' 갱신</div>',
+      '  <div class="app-sub">' + (pr.sectorCount || 15) + '개 글로벌 섹터 기상·기대수익률 · ' + esc(pr.updatedAtKst || '—') + ' 갱신</div>',
       '  <div class="kpi-row">',
       '    <div class="kpi"><div class="kpi-num">' + pr.forecastCount + '<small>건</small></div><div class="kpi-lbl">누적 섹터 예상 (' + pr.historyRecords + '일 × ' + pr.sectorCount + '섹터)</div></div>',
       '    <div class="kpi-sep"></div>',
@@ -177,6 +177,7 @@
       pr.graded ? '' : '    <span class="tag warn">표본 축적 중(' + pr.pending + '건)</span>',
       '    <span class="fact">▲ 상향 ' + (dir['상향'] || 0) + '</span><span class="fact">▬ 보합 ' + (dir['보합'] || 0) + '</span><span class="fact">▼ 하향 ' + (dir['하향'] || 0) + '</span>',
       '    <span class="fact">☀️ 맑음 ' + pr.sunnyCount + '섹터</span><span class="fact">🌧️ 흐림 ' + pr.cloudyCount + '섹터</span>',
+      (pr.divergence ? '    <span class="fact">🟢 매집 의심 ' + ((pr.divergence.accumulation || {}).tracked || 0) + '</span><span class="fact">🔴 물량 소화 ' + ((pr.divergence.distribution || {}).tracked || 0) + '</span>' : ''),
       '  </div>',
       '  <div class="bar-cap"><span>방향 채점: 기록 후 3거래일 가격 ±1% 기준</span></div>',
       '</div>',
@@ -332,6 +333,9 @@
       const bits = [];
       if (c.crash != null) bits.push('🛡️ ' + c.crash + (c.crashBand ? '(' + esc(c.crashBand) + ')' : ''));
       if (c.sectorName) bits.push((c.sectorIcon || '') + ' ' + esc(c.sectorName) + (c.weather != null ? ' ' + num(c.weather, 0) : ''));
+      if (c.vixBackwardation) bits.push('⚠️ VIX 백워데이션');
+      if (c.vpocLabel) bits.push('🧱 ' + esc(c.vpocLabel));
+      if (c.divergence) bits.push(c.divergence === 'accumulation' ? '🟢 바닥 매집 의심' : '🔴 고점 물량 소화');
       if (bits.length) ctx = '<div class="row-ctx">기록 당시 ' + bits.join(' · ') + '</div>';
     } else if (r.app === 'prophet') {
       ctx = '<div class="row-ctx">' + esc(r.note || '') + '</div>';
@@ -471,13 +475,19 @@
     }
 
     const sectors = pr.sectors || [];
+    const pdv = pr.divergence || null;
     const prophetCard = [
       '<div class="ctx-card">',
-      '  <div class="ctx-head"><div class="ctx-title">🔮 예언자 15섹터</div><span class="ctx-date">' + esc(pr.updatedAtKst || '—') + '</span></div>',
+      '  <div class="ctx-head"><div class="ctx-title">🔮 예언자 ' + (pr.sectorCount || 15) + '섹터</div><span class="ctx-date">' + esc(pr.updatedAtKst || '—') + '</span></div>',
       '  <div class="app-facts" style="margin-bottom:8px">',
       '    <span class="fact">누적 예상 ' + pr.forecastCount + '건</span><span class="fact">채점 ' + pr.graded + '건</span>',
       '    <span class="fact">▲ 상향 ' + ((pr.directionCounts || {})['상향'] || 0) + '</span><span class="fact">▬ 보합 ' + ((pr.directionCounts || {})['보합'] || 0) + '</span><span class="fact">▼ 하향 ' + ((pr.directionCounts || {})['하향'] || 0) + '</span>',
       '  </div>',
+      pdv ? '  <div class="app-facts" style="margin-bottom:8px">' +
+        '<span class="fact">🟢 바닥 매집 의심 ' + ((pdv.accumulation || {}).tracked || 0) + '건</span>' +
+        '<span class="fact">🔴 고점 물량 소화 ' + ((pdv.distribution || {}).tracked || 0) + '건</span>' +
+        (pdv.sampleOk ? '<span class="fact">괴리 적중 ' + pct(pdv.pct) + ' (' + pdv.hits + '/' + pdv.graded + ')</span>'
+          : '<span class="tag warn">괴리 표본 축적 중(' + (pdv.tracked || 0) + '건)</span>') + '</div>' : '',
       '  <div class="sector-grid">',
       sectors.map((s) => {
         const w = s.weather;
@@ -553,8 +563,10 @@
       '    <div class="kv-cell"><div class="kv-l">풋 벽 지지</div><div class="kv-v">' + (ls.putWallSupport != null ? ls.putWallSupport : '—') + ' / ' + (ls.withWalls != null ? ls.withWalls : '—') + '</div></div>',
       '    <div class="kv-cell"><div class="kv-l">평균 PCR</div><div class="kv-v">' + num(ls.avgPcr, 2) + '</div></div>',
       '    <div class="kv-cell"><div class="kv-l">당시 VIX · 크래시</div><div class="kv-v">' + num(ls.vix, 1) + ' · ' + num(ls.avgCrash, 0) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">⚠️ VIX 백워데이션</div><div class="kv-v">' + (ls.vixBackwardationKnown ? ls.vixBackwardation + ' / ' + ls.vixBackwardationKnown : '—') + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">🧱 VPOC+벽 합류</div><div class="kv-v">' + (ls.vpocConfluence != null ? ls.vpocConfluence + ' / ' + (ls.vpocKnown != null ? ls.vpocKnown : ls.count) : '—') + '</div></div>',
       '  </div>',
-      '  <div class="src-note">기준일 ' + esc(ls.asOf || '—') + ' 예측들은 3거래일 뒤부터 순차 채점됩니다. 풋 벽 지지 = 현재가가 풋 벽 위 0~5% 안.</div>',
+      '  <div class="src-note">기준일 ' + esc(ls.asOf || '—') + ' 예측들은 3거래일 뒤부터 순차 채점됩니다. 풋 벽 지지 = 현재가가 풋 벽 위 0~5% 안. VIX 백워데이션은 VIX > VIX3M, VPOC+벽 합류는 현물 매물대 VPOC가 풋/콜 벽과 1% 안으로 겹친 예측 수입니다(신규 필드는 다음 스냅샷부터 채워집니다).</div>',
       '</div>'
     ].join('');
 
