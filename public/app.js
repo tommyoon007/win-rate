@@ -578,7 +578,8 @@
     const mCnt = mRad.countsTickers || {};
     const c150 = mCnt.d150 || {}, c300 = mCnt.d300 || {};
     const mHist = mi.historyDates || {};
-    const surgeTxt = (mNews.recentSurges || []).map((s) => s.ticker + (s.flag ? ' ' + s.flag : '')).join(' · ') || '없음';
+    const surgeTxt = (mNews.recentSurges || []).map((s) => s.ticker + (s.flag ? ' ' + s.flag.replace(' 급증', '').replace('뉴스 ', '') : '')).join(' · ') || '없음';
+    const moodTxt = String(mBrief.moodVsFlow || '—').replace('브리핑 ', '').replace('실제 지수 ', '지수 ').replace('실제 흐름', '실제 흐름');
     const miniCard = [
       '<div class="ctx-card">',
       '  <div class="ctx-head"><div class="ctx-title">🧩 미니앱 4종 신호</div><span class="ctx-date">' + esc(mi.updatedAtKst || '—') + '</span></div>',
@@ -588,7 +589,7 @@
       '    <div class="kv-cell"><div class="kv-l">📡 300일선 근접</div><div class="kv-v">상승근접 ' + (c300.S || 0) + ' · 하락근접 ' + (c300.H || 0) + '</div></div>',
       '    <div class="kv-cell"><div class="kv-l">🗂️ 뉴스 급증 <span class="dim">(' + esc(mNews.asof || '—') + ')</span></div><div class="kv-v">' + esc(surgeTxt) + '</div></div>',
       '    <div class="kv-cell"><div class="kv-l">📈 증시 브리핑 심리 <span class="dim">(' + esc(mBrief.asof || '—') + ')</span></div><div class="kv-v ' + (mBrief.tone === '긍정' ? 'good' : mBrief.tone === '부정' ? 'neg' : '') + '">' + esc(mBrief.tone || '—') + ' <span class="dim">' + signed(mBrief.toneScore, 2) + '</span></div></div>',
-      '    <div class="kv-cell"><div class="kv-l">브리핑 vs 실제 흐름</div><div class="kv-v">' + esc(mBrief.moodVsFlow || '—') + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">브리핑 vs 실제 흐름</div><div class="kv-v">' + esc(moodTxt) + '</div></div>',
       '  </div>',
       '  <div class="app-facts"><span class="fact">이평선 ' + (mRad.count || '—') + '종목(+지수 ' + (mRad.extraCount || 0) + ')</span><span class="fact">히스토리 반도체 ' + (mHist.semiconductor || 0) + '일 · 뉴스 ' + (mHist.news || 0) + '일 · 브리핑 ' + (mHist.briefing || 0) + '일</span></div>',
       '  <div class="src-note">' + esc(mi.briefDetail || '') + ' · 개인정보 없는 공개 시장 신호만 사용</div>',
