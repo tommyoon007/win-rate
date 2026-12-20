@@ -88,6 +88,14 @@ APP_URLS = {
 MARKET_LABEL = {"us": "미국", "kr": "한국"}
 RESULT_LABEL = {"bull": "상방", "box": "박스", "bear": "하방"}
 GROUP_LABEL = {"expiry": "만기·시장", "macro": "거시·섹터", "option": "옵션·수급", "prob": "확률"}
+APP_META = {
+    "derivatives": {"name": "파생 레이더", "emoji": "📡"},
+    "crash": {"name": "크래시 레이더", "emoji": "🛡️"},
+    "prophet": {"name": "예언자", "emoji": "🔮"},
+    "quant": {"name": "퀀트투자", "emoji": "📊"},
+    "radar": {"name": "종목 레이더", "emoji": "📈"},
+    "mnav": {"name": "MNAV", "emoji": "🪙"},
+}
 
 # 파생 레이더 snapshot.mjs 의 종목 → 예언자 섹터 매핑(SECTOR_ALIAS)과 동일한 규칙
 SECTOR_ALIAS = {
@@ -485,7 +493,9 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
             "key": key, "market": p0.get("market"), "marketLabel": MARKET_LABEL.get(p0.get("market")),
             "symbol": symbol, "displayName": display, "nRecords": len(rows),
             "graded": pooled["n"], "pending": len(rows) * len(HORIZONS) - pooled["n"],
-            "h3": h3, "h5": h5, "pooled": pooled, "lastAsOf": max(str(r0.get("asOf")) for r0 in rows),
+            "h3": h3, "h5": h5, "pooled": pooled,
+            "pct": pooled["pct"], "n": pooled["n"], "hits": pooled["hits"],
+            "lastAsOf": max(str(r0.get("asOf")) for r0 in rows),
         })
     symbols.sort(key=lambda s: (0 if s["graded"] > 0 else 1,
                                 -(s["pooled"]["hitRate"] if s["pooled"]["hitRate"] is not None else -1),
@@ -527,50 +537,71 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
 def combo_defs():
     return [
         dict(id="dte_ge3", label="만기 3일 이상", group="expiry", detail="DTE ≥ 3일",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: (p.get("dteDays") or 0) >= 3),
         dict(id="dte_lt3", label="초단기 만기", group="expiry", detail="DTE < 3일",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: (p.get("dteDays") is not None and p.get("dteDays") < 3)),
         dict(id="us", label="미국 종목", group="expiry", detail="시장 = 미국",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("market") == "us"),
         dict(id="kr", label="한국 종목", group="expiry", detail="시장 = 한국",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("market") == "kr"),
         dict(id="dte_ge3_us", label="만기 3일 이상 + 미국", group="expiry", detail="DTE ≥ 3일 · 미국",
+             apps=["derivatives"], signalCount=2,
              test=lambda p: (p.get("dteDays") or 0) >= 3 and p.get("market") == "us"),
         dict(id="crash_lt35", label="크래시 35 미만", group="macro", detail="기록일 위험지수 < 35",
+             apps=["crash"], signalCount=1,
              test=lambda p: p.get("_crash") is not None and p["_crash"] < 35),
         dict(id="crash_ge35", label="크래시 35 이상", group="macro", detail="기록일 위험지수 ≥ 35",
+             apps=["crash"], signalCount=1,
              test=lambda p: p.get("_crash") is not None and p["_crash"] >= 35),
         dict(id="crash_lt35_sunny", label="크래시 35 미만 + 섹터 맑음", group="macro",
              detail="위험지수 < 35 · 기상 61+",
+             apps=["crash", "prophet"], signalCount=2,
              test=lambda p: p.get("_crash") is not None and p["_crash"] < 35 and (p.get("_weather") or 0) >= 61),
         dict(id="crash_lt35_sunny_putwall", label="크래시 35 미만 + 섹터 맑음 + 풋 벽 지지", group="macro",
              detail="위험지수 < 35 · 기상 61+ · 풋 벽 위 0~5%",
+             apps=["crash", "prophet", "derivatives"], signalCount=3,
              test=lambda p: (p.get("_crash") is not None and p["_crash"] < 35 and (p.get("_weather") or 0) >= 61
                              and p.get("_pw_dist") is not None and p["_pw_dist"] <= PUT_WALL_SUPPORT_PCT)),
         dict(id="sector_sunny", label="섹터 맑음", group="macro", detail="예언자 기상 61+",
+             apps=["prophet"], signalCount=1,
              test=lambda p: (p.get("_weather") or 0) >= 61),
         dict(id="sector_cloudy", label="섹터 흐림", group="macro", detail="예언자 기상 40 이하",
+             apps=["prophet"], signalCount=1,
              test=lambda p: p.get("_weather") is not None and p["_weather"] <= 40),
         dict(id="vix_lt20", label="VIX 20 미만", group="macro", detail="기록일 VIX < 20",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("vix") is not None and p["vix"] < 20),
         dict(id="vix_ge20", label="VIX 20 이상", group="macro", detail="기록일 VIX ≥ 20",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("vix") is not None and p["vix"] >= 20),
         dict(id="put_wall_support", label="풋 벽 지지", group="option", detail="현재가가 풋 벽 위 0~5%",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("_pw_dist") is not None and p["_pw_dist"] <= PUT_WALL_SUPPORT_PCT),
         dict(id="call_wall_room", label="콜 벽까지 3% 이상 여유", group="option", detail="현재가 → 콜 벽 ≥ 3%",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("_cw_room") is not None and p["_cw_room"] >= CALL_WALL_ROOM_PCT),
         dict(id="gex_positive", label="GEX 양수", group="option", detail="딜러 헤지 안정 구간",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: bool((p.get("gex") or {}).get("regime") == "positive")),
         dict(id="pcr_lt1", label="PCR 1 미만", group="option", detail="풋/콜 거래량 비 < 1",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("pcr") is not None and p["pcr"] < 1),
         dict(id="box_top", label="박스 우세", group="prob", detail="박스 확률이 최대",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("_top") == "box"),
         dict(id="dir_top", label="방향성 우세", group="prob", detail="상방·하방 확률이 최대",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("_top") in ("bull", "bear")),
         dict(id="near_neutral", label="예측 혼조 근접", group="prob", detail="최대-차순위 확률 차 ≤ 5%p",
+             apps=["derivatives"], signalCount=1,
              test=lambda p: bool(p.get("nearNeutral"))),
         dict(id="put_wall_support_dte_ge3", label="풋 벽 지지 + 만기 3일 이상", group="option",
              detail="풋 벽 위 0~5% · DTE ≥ 3일",
+             apps=["derivatives"], signalCount=2,
              test=lambda p: (p.get("_pw_dist") is not None and p["_pw_dist"] <= PUT_WALL_SUPPORT_PCT
                              and (p.get("dteDays") or 0) >= 3)),
     ]
@@ -593,11 +624,17 @@ def build_combos(preds, baseline_pct):
         else:
             extra = f" · 채점 {pooled['n']}건" if 0 < pooled["n"] < MIN_SAMPLE else ""
             status_text = f"표본 축적 중({len(rows)}건{extra})"
+        apps = spec.get("apps") or ["derivatives"]
+        signal_count = spec.get("signalCount") or len(apps)
         combos.append({
             "id": spec["id"], "label": spec["label"], "group": spec["group"],
             "groupLabel": GROUP_LABEL.get(spec["group"], spec["group"]), "detail": spec["detail"],
+            "apps": apps,
+            "appLabels": [f"{APP_META[a]['emoji']} {APP_META[a]['name']}" for a in apps if a in APP_META],
+            "signalCount": signal_count, "kind": "single" if signal_count <= 1 else "combo",
             "n_records": len(rows), "graded": pooled["n"], "pending": len(rows) * len(HORIZONS) - pooled["n"],
             "h3": h3, "h5": h5, "pooled": pooled, "liftPp": lift,
+            "pct": pooled["pct"], "n": pooled["n"], "hits": pooled["hits"],
             "sampleOk": sample_ok, "minSample": MIN_SAMPLE,
             "status": "ok" if sample_ok else "accumulating", "statusText": status_text,
             "rank": None,
@@ -609,6 +646,98 @@ def build_combos(preds, baseline_pct):
     acc = [c for c in combos if not c["sampleOk"]]
     acc.sort(key=lambda c: (-c["n_records"], -(c["pooled"]["n"] or 0), c["label"]))
     return ok + acc
+
+
+# ---------------------------------------------------------------------------
+# 승률 그래프용: 일별·누적 추이 · 단일/결합 신호 비교
+# ---------------------------------------------------------------------------
+def build_daily_trend(rows):
+    """채점 완료 행을 결과 확정일(gradedDate) 기준으로 묶어 일별·누적 승률 시계열을 만든다."""
+    buckets = {}
+    for row in rows:
+        if row.get("status") not in ("hit", "miss"):
+            continue
+        date = row.get("gradedDate") or str(row.get("gradedAt") or "")[:10]
+        if not date:
+            continue
+        b = buckets.setdefault(date, {"date": date, "scoredCount": 0, "hitCount": 0})
+        b["scoredCount"] += 1
+        b["hitCount"] += 1 if row.get("hit") else 0
+    out = []
+    cum_n = cum_h = 0
+    for date in sorted(buckets):
+        b = buckets[date]
+        cum_n += b["scoredCount"]
+        cum_h += b["hitCount"]
+        out.append({
+            "date": date,
+            "scoredCount": b["scoredCount"],
+            "hitCount": b["hitCount"],
+            "dailyWinRate": pct_of(b["hitCount"], b["scoredCount"]),
+            "cumulativeCount": cum_n,
+            "cumulativeHits": cum_h,
+            "cumulativeWinRate": pct_of(cum_h, cum_n),
+        })
+    return out
+
+
+def build_comparison(combos, deriv_section, prophet_section, baseline_pooled, graded_rows):
+    """막대그래프용: 단일 신호 vs 결합 신호(2·3개 교차) 승률 + 출처 앱별 현황."""
+    items, pending = [], []
+    for c in combos:
+        entry = {
+            "id": c["id"], "label": c["label"], "detail": c["detail"],
+            "kind": c["kind"], "signalCount": c["signalCount"],
+            "apps": c["apps"], "appLabels": c["appLabels"],
+            "pct": c["pooled"]["pct"], "n": c["pooled"]["n"], "hits": c["pooled"]["hits"],
+            "liftPp": c["liftPp"], "sampleOk": c["sampleOk"], "rank": c["rank"],
+            "h3Pct": c["h3"]["pct"], "h5Pct": c["h5"]["pct"],
+        }
+        if entry["n"] and entry["pct"] is not None:
+            items.append(entry)
+        else:
+            pending.append(entry)
+    items.sort(key=lambda x: (-(x["pct"] or 0), -(x["n"] or 0), x["label"]))
+    pending.sort(key=lambda x: (0 if x["kind"] == "combo" else 1, -(x["signalCount"] or 0), x["label"]))
+
+    d_h3, d_h5, d_po = deriv_section["h3"], deriv_section["h5"], deriv_section["pooled"]
+    crash_rows = [r for r in graded_rows
+                  if r.get("app") == "derivatives" and (r.get("context") or {}).get("crashBand")]
+    crash_band_counts = {}
+    for r in crash_rows:
+        b = (r.get("context") or {}).get("crashBand")
+        crash_band_counts[b] = crash_band_counts.get(b, 0) + 1
+    crash_band_text = " · ".join(f"{k} {v}건" for k, v in crash_band_counts.items())
+    crash_hits = sum(1 for r in crash_rows if r.get("hit"))
+
+    p_graded = prophet_section.get("graded") or 0
+    sources = [
+        {"key": "derivatives", "emoji": "📡", "name": "파생 레이더", "label": "전체 3·5일 합산",
+         "pct": d_po["pct"], "n": d_po["n"], "hits": d_po["hits"], "sampleOk": d_po["n"] >= MIN_SAMPLE,
+         "isBaseline": True,
+         "detail": f"3거래일 {d_h3['pct']}% ({d_h3['hits']}/{d_h3['n']}) · 5거래일 {d_h5['pct']}% ({d_h5['hits']}/{d_h5['n']})"},
+        {"key": "crash", "emoji": "🛡️", "name": "크래시 레이더", "label": "위험지수 컨텍스트",
+         "pct": pct_of(crash_hits, len(crash_rows)), "n": len(crash_rows), "hits": crash_hits,
+         "sampleOk": len(crash_rows) >= MIN_SAMPLE,
+         "detail": ("채점 표본 밴드: " + crash_band_text) if crash_band_text else "채점 표본 없음"},
+        {"key": "prophet", "emoji": "🔮", "name": "예언자", "label": "섹터 방향 3거래일",
+         "pct": prophet_section.get("pct"), "n": p_graded, "hits": prophet_section.get("hits") or 0,
+         "sampleOk": p_graded >= MIN_SAMPLE,
+         "detail": (f"3거래일 후 {prophet_section.get('pending', 0)}건 채점 예정 · 스냅샷 {prophet_section.get('historyRecords', 0)}일분"
+                    if not p_graded else f"스냅샷 {prophet_section.get('historyRecords', 0)}일분")},
+        {"key": "quant", "emoji": "📊", "name": "퀀트투자", "label": "퀄리티·모멘텀·어닝",
+         "pct": None, "n": 0, "hits": 0, "sampleOk": False, "detail": "일별 예측 이력 없음 · 현재 스냅샷만"},
+        {"key": "radar", "emoji": "📈", "name": "종목 레이더", "label": "150·300 이평선",
+         "pct": None, "n": 0, "hits": 0, "sampleOk": False, "detail": "일별 예측 이력 없음 · 현재 스냅샷만"},
+        {"key": "mnav", "emoji": "🪙", "name": "MNAV", "label": "BTC·MSTR 지표",
+         "pct": None, "n": 0, "hits": 0, "sampleOk": False, "detail": "예측 이력 없음 · 현재 지표만"},
+    ]
+    return {
+        "baseline": {"pct": baseline_pooled.get("pct"), "n": baseline_pooled.get("n"), "hits": baseline_pooled.get("hits")},
+        "items": items, "pending": pending, "sources": sources,
+        "singleCount": sum(1 for x in items if x["kind"] == "single"),
+        "comboCount": sum(1 for x in items if x["kind"] == "combo"),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -739,6 +868,9 @@ def main():
             return (0, -_iso_key(row.get("gradedAt") or row.get("gradedDate")), 0, "")
         return (1, -_iso_key(row.get("asOf")), row.get("horizon") or 0, row.get("appLabel") or "")
     recent.sort(key=sort_key)
+    daily_trend = build_daily_trend(recent)
+    comparison = build_comparison(combos, deriv_section, prophet_section, overall_pooled,
+                                  [r for r in recent if r["status"] in ("hit", "miss")])
 
     quant_section = build_quant_section(quant_doc)
     radar_section = build_radar_section(radar_doc)
@@ -770,6 +902,8 @@ def main():
             "mnav": mnav_section,
         },
         "combos": combos,
+        "dailyTrend": daily_trend,
+        "comparison": comparison,
         "recent": recent,
         "symbols": symbols,
         "sources": source_meta,
@@ -793,6 +927,10 @@ def main():
     print(f"예언자: 스냅샷 {prophet_section['historyRecords']}일 × {prophet_section['sectorCount']}섹터 = {prophet_section['forecastCount']}건 · 채점 {prophet_section['graded']}건 · 방향 {prophet_section['directionCounts']}")
     print(f"크래시: {crash_section['score']} ({crash_section['bandLabel']}·{crash_section['statusText']}) · VIX {crash_section['vix']} · 6거래일 변화 {crash_section['change']}")
     print(f"종목 성적표: {len(symbols)}종목 · 최근 채점/대기 행 {len(recent)}개")
+    if daily_trend:
+        lt = daily_trend[-1]
+        print(f"승률 추이: {len(daily_trend)}일 · 최신 {lt['date']} 일별 {lt['dailyWinRate']}% ({lt['hitCount']}/{lt['scoredCount']}) · 누적 {lt['cumulativeWinRate']}% ({lt['cumulativeHits']}/{lt['cumulativeCount']})")
+    print(f"비교 차트: 단일 {comparison['singleCount']} · 결합 {comparison['comboCount']} · 축적 중 {len(comparison['pending'])}")
     print("\n[신호 조합 랭킹]")
     for c in combos:
         print(f"  {('#' + str(c['rank'])) if c['rank'] else '  ·'} {c['label']:28s} rec={c['n_records']:2d} "

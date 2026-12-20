@@ -13,6 +13,7 @@
     section: 'winrate:section'
   };
   const RECENT_PAGE = 12;
+  const APP_EMOJI = { derivatives: '📡', crash: '🛡️', prophet: '🔮', quant: '📊', radar: '📈', mnav: '🪙' };
 
   const state = {
     data: null,
@@ -21,6 +22,11 @@
     recentApp: 'all',
     recentLimit: RECENT_PAGE,
     symbolSort: 'rate',
+    compareFilter: 'all',
+    trendIdx: -1,
+    trendPts: [],
+    trendGeo: null,
+    trendUid: 0,
     live: null,
     loading: false
   };
@@ -573,11 +579,274 @@
     }).join('');
   }
 
+  /* ---------------- charts: 승률 추이 · 비교 ---------------- */
+  function mmdd(dateStr) {
+    if (!dateStr) return '';
+    const s2 = String(dateStr);
+    return s2.length >= 10 ? s2.slice(5, 10) : s2;
+  }
+  function weekdayShort(dateStr) {
+    try {
+      const d = new Date(String(dateStr).slice(0, 10) + 'T00:00:00+09:00');
+      return ['일', '월', '화', '수', '목', '금', '토'][d.getDay()];
+    } catch (e) { return ''; }
+  }
+
+  function trendReadoutHtml(idx) {
+    const pts = state.trendPts || [];
+    if (!pts.length) return '';
+    const i = Math.max(0, Math.min(pts.length - 1, idx));
+    const p = pts[i];
+    const isLatest = i === pts.length - 1;
+    const base = state.data.baseline.pooledPct;
+    const dayCls = rateCls(p.dailyWinRate, base);
+    const cumCls = rateCls(p.cumulativeWinRate, base);
+    const wd = weekdayShort(p.date);
+    return [
+      '<div class="tr-cell is-sel">',
+      '  <span class="tr-k">' + (isLatest ? '📍 최신' : '👆 선택') + ' · ' + esc(mmdd(p.date)) + (wd ? ' (' + wd + ')' : '') + '</span>',
+      '  <span class="tr-v">' + esc(p.scoredCount) + '건<small>채점</small></span>',
+      '  <span class="tr-sub">' + esc(p.hitCount) + '건 적중</span>',
+      '</div>',
+      '<div class="tr-cell">',
+      '  <span class="tr-k">일별 승률</span>',
+      '  <span class="tr-v ' + dayCls + '">' + pct(p.dailyWinRate) + '</span>',
+      '  <span class="tr-sub">' + esc(p.hitCount) + '/' + esc(p.scoredCount) + ' · 그날 확정</span>',
+      '</div>',
+      '<div class="tr-cell">',
+      '  <span class="tr-k">누적 승률</span>',
+      '  <span class="tr-v ' + cumCls + '">' + pct(p.cumulativeWinRate) + '</span>',
+      '  <span class="tr-sub">' + esc(p.cumulativeHits) + '/' + esc(p.cumulativeCount) + ' · 전체</span>',
+      '</div>'
+    ].join('');
+  }
+
+  function applyTrendMarker(idx) {
+    const g = state.trendGeo;
+    if (!g) return;
+    const i = Math.max(0, Math.min(g.n - 1, idx));
+    state.trendIdx = i;
+    const svg = $('#trendChart svg');
+    if (svg) {
+      const x = g.xs[i], y = g.cumY[i];
+      const line = svg.querySelector('.trm-line');
+      const ring = svg.querySelector('.trm-ring');
+      if (line) { line.setAttribute('x1', x.toFixed(1)); line.setAttribute('x2', x.toFixed(1)); }
+      if (ring) { ring.setAttribute('cx', x.toFixed(1)); ring.setAttribute('cy', y.toFixed(1)); }
+    }
+    const ro = $('#trendReadout');
+    if (ro) ro.innerHTML = trendReadoutHtml(i);
+  }
+
+  function renderTrend(keepIdx) {
+    const box = $('#trendChart');
+    const ro = $('#trendReadout');
+    if (!box || !ro) return;
+    const pts = (state.data && state.data.dailyTrend) || [];
+    state.trendPts = pts;
+    if (!pts.length) {
+      box.innerHTML = '<div class="empty">아직 채점 결과가 확정된 예측이 없어 추이를 그릴 수 없습니다.</div>';
+      ro.innerHTML = '';
+      state.trendGeo = null;
+      return;
+    }
+    const W = Math.max(260, Math.round(box.clientWidth || 320));
+    const H = W < 520 ? 200 : 236;
+    const padL = 34, padR = 12, padT = 12, padB = 24;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    const n = pts.length;
+    const xAt = (i) => (n === 1 ? padL + plotW / 2 : padL + (plotW * i) / (n - 1));
+    const yAt = (v) => padT + plotH * (1 - Math.max(0, Math.min(100, Number(v) || 0)) / 100);
+    const xs = pts.map((_, i) => xAt(i));
+    const cumY = pts.map((p) => yAt(p.cumulativeWinRate));
+    const dayY = pts.map((p) => yAt(p.dailyWinRate));
+
+    state.trendUid = (state.trendUid || 0) + 1;
+    const uid = 'tr' + state.trendUid;
+    const parts = [];
+    parts.push('<svg viewBox="0 0 ' + W + ' ' + H + '" width="' + W + '" height="' + H + '" role="img" aria-label="일별·누적 승률 추이 그래프" preserveAspectRatio="xMidYMid meet">');
+    parts.push('<defs>');
+    parts.push('<linearGradient id="' + uid + 'a" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="var(--gold)" stop-opacity=".30"/>' +
+      '<stop offset="100%" stop-color="var(--gold)" stop-opacity="0"/></linearGradient>');
+    parts.push('<linearGradient id="' + uid + 'b" x1="0" y1="0" x2="0" y2="1">' +
+      '<stop offset="0%" stop-color="var(--accent)" stop-opacity=".55"/>' +
+      '<stop offset="100%" stop-color="var(--accent)" stop-opacity=".10"/></linearGradient>');
+    parts.push('</defs>');
+
+    [0, 25, 50, 75, 100].forEach((v) => {
+      const y = yAt(v);
+      const is50 = v === 50;
+      parts.push('<line x1="' + padL + '" y1="' + y.toFixed(1) + '" x2="' + (W - padR) + '" y2="' + y.toFixed(1) + '" stroke="' + (is50 ? 'var(--muted)' : 'var(--line)') + '" stroke-width="' + (is50 ? '1.2' : '1') + '"' + (is50 ? ' stroke-dasharray="4 4"' : '') + ' opacity="' + (is50 ? '.75' : '.9') + '"/>');
+      parts.push('<text x="' + (padL - 6) + '" y="' + (y + 3.2).toFixed(1) + '" text-anchor="end" font-size="9.5" fill="' + (is50 ? 'var(--muted)' : 'var(--faint)') + '" font-weight="' + (is50 ? '700' : '500') + '">' + v + '%</text>');
+    });
+
+    const slot = n === 1 ? plotW : plotW / (n - 1);
+    const bw = Math.max(5, Math.min(18, slot * 0.34));
+    pts.forEach((p, i) => {
+      const x = xs[i] - bw / 2;
+      const y = dayY[i];
+      const h = Math.max(2, yAt(0) - y);
+      parts.push('<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h.toFixed(1) + '" rx="' + Math.min(4, bw / 2).toFixed(1) + '" fill="url(#' + uid + 'b)"/>');
+    });
+
+    const linePts = pts.map((p, i) => xs[i].toFixed(1) + ',' + cumY[i].toFixed(1)).join(' ');
+    const areaPath = 'M ' + xs[0].toFixed(1) + ' ' + (padT + plotH).toFixed(1) +
+      ' L ' + pts.map((p, i) => xs[i].toFixed(1) + ' ' + cumY[i].toFixed(1)).join(' L ') +
+      ' L ' + xs[n - 1].toFixed(1) + ' ' + (padT + plotH).toFixed(1) + ' Z';
+    parts.push('<path d="' + areaPath + '" fill="url(#' + uid + 'a)"/>');
+    if (n > 1) {
+      parts.push('<polyline points="' + linePts + '" fill="none" stroke="var(--gold)" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>');
+    }
+    pts.forEach((p, i) => {
+      parts.push('<circle cx="' + xs[i].toFixed(1) + '" cy="' + cumY[i].toFixed(1) + '" r="3.6" fill="var(--surface)" stroke="var(--gold)" stroke-width="2.2"/>');
+    });
+
+    const step = n <= 7 ? 1 : Math.ceil(n / 6);
+    pts.forEach((p, i) => {
+      const show = i === 0 || i === n - 1 || i % step === 0;
+      if (!show) return;
+      if (step > 1 && i === n - 2) return;
+      const isLast = n > 1 && i === n - 1;
+      const tx = isLast ? (W - 1) : xs[i];
+      const anchor = isLast ? 'end' : 'middle';
+      parts.push('<text x="' + tx.toFixed(1) + '" y="' + (H - 7) + '" text-anchor="' + anchor + '" font-size="9.5" fill="var(--faint)">' + esc(mmdd(p.date)) + '</text>');
+    });
+
+    parts.push('<g class="tr-marker">' +
+      '<line class="trm-line" x1="0" y1="' + padT + '" x2="0" y2="' + (padT + plotH) + '" stroke="var(--text)" stroke-width="1" stroke-dasharray="3 3" opacity=".45"/>' +
+      '<circle class="trm-ring" cx="0" cy="0" r="6.5" fill="none" stroke="var(--text)" stroke-width="2" opacity=".85"/>' +
+      '</g>');
+    parts.push('<rect class="tr-hit" x="' + padL + '" y="' + padT + '" width="' + plotW + '" height="' + plotH + '" fill="transparent"/>');
+    parts.push('</svg>');
+    box.innerHTML = parts.join('');
+
+    state.trendGeo = { W: W, H: H, padL: padL, padR: padR, padT: padT, padB: padB, plotW: plotW, plotH: plotH, xs: xs, cumY: cumY, dayY: dayY, n: n };
+    let idx = (typeof keepIdx === 'number' && keepIdx >= 0) ? Math.min(keepIdx, n - 1) : (state.trendIdx >= 0 ? Math.min(state.trendIdx, n - 1) : n - 1);
+    applyTrendMarker(idx);
+  }
+
+  function bindTrendEvents() {
+    const box = $('#trendChart');
+    if (!box) return;
+    const pick = (clientX) => {
+      const g = state.trendGeo;
+      const svg = box.querySelector('svg');
+      if (!g || !svg) return;
+      const rect = svg.getBoundingClientRect();
+      if (!rect.width) return;
+      const x = (clientX - rect.left) * (g.W / rect.width);
+      let best = 0, bestD = Infinity;
+      g.xs.forEach((px, i) => { const d = Math.abs(px - x); if (d < bestD) { bestD = d; best = i; } });
+      if (best !== state.trendIdx) applyTrendMarker(best);
+    };
+    box.addEventListener('pointermove', (e) => pick(e.clientX));
+    box.addEventListener('pointerdown', (e) => pick(e.clientX));
+    box.addEventListener('touchstart', (e) => { if (e.touches && e.touches[0]) pick(e.touches[0].clientX); }, { passive: true });
+    box.addEventListener('touchmove', (e) => { if (e.touches && e.touches[0]) pick(e.touches[0].clientX); }, { passive: true });
+    box.addEventListener('contextmenu', (e) => e.preventDefault());
+  }
+
+  function kindBadge(it) {
+    const sc = it.signalCount || 2;
+    const label = it.kind === 'combo' ? ('결합 ' + sc) : '단일';
+    const cls = it.kind === 'combo' ? (sc >= 3 ? 'k-combo3' : 'k-combo') : 'k-single';
+    return '<span class="kind-badge ' + cls + '">' + label + '</span>';
+  }
+
+  function compareRowHtml(it, base) {
+    const rc = rateCls(it.pct, base);
+    const cls = it.sampleOk ? rc : 'muted';
+    const fillCls = it.sampleOk
+      ? (rc === 'good' ? ' is-good' : rc === 'gold' ? ' is-gold' : rc === 'neg' ? ' is-neg' : '')
+      : ' hatched';
+    const emojis = (it.apps || []).map((a) => APP_EMOJI[a] || '').join('');
+    const lift = it.liftPp;
+    const liftHtml = lift == null ? '' : lift > 0
+      ? '<span class="lift-up">▲ +' + num(lift, 1) + '%p</span>'
+      : lift < 0 ? '<span class="lift-down">▼ ' + num(lift, 1) + '%p</span>' : '<span class="dim">– 0%p</span>';
+    const w = Math.max(0, Math.min(100, Number(it.pct) || 0));
+    const refTag = it.sampleOk ? '' : '<span class="ref-tag">표본 ' + it.n + '건 · 참고</span>';
+    return [
+      '<div class="cmp-row' + (it.sampleOk ? '' : ' is-ref') + '">',
+      '  <div class="cmp-top">',
+      kindBadge(it),
+      '    <span class="cmp-label">' + esc(it.label) + '</span>',
+      '    <span class="cmp-val ' + cls + '">' + pct(it.pct) + '</span>',
+      '    <span class="cmp-n">' + it.hits + '/' + it.n + '</span>',
+      '  </div>',
+      '  <div class="cmp-track"><div class="cmp-fill' + fillCls + '" style="width:' + w + '%"></div><div class="cmp-base" style="left:' + Math.max(0, Math.min(100, Number(base) || 0)) + '%"></div></div>',
+      '  <div class="cmp-sub">',
+      '    <span>' + (emojis ? emojis + ' ' : '') + esc(it.detail || '') + '</span>',
+      '    <span>' + liftHtml + refTag + '</span>',
+      '  </div>',
+      '</div>'
+    ].join('');
+  }
+
+  function renderCompare() {
+    const d = state.data;
+    const cmp = d.comparison;
+    const bars = $('#compareBars');
+    if (!cmp || !bars) return;
+    const base = d.baseline.pooledPct;
+    const items = cmp.items || [];
+    const pend = cmp.pending || [];
+    const f = state.compareFilter;
+    const counts = {
+      all: items.length,
+      single: items.filter((x) => x.kind === 'single').length,
+      combo: items.filter((x) => x.kind === 'combo').length
+    };
+    $('#compareChips').innerHTML = [['all', '전체'], ['single', '단일 신호'], ['combo', '결합 신호']].map(([k, label]) =>
+      '<button class="chip' + (f === k ? ' is-on' : '') + '" type="button" data-kind="' + k + '" role="tab" aria-selected="' + (f === k) + '">' + label + ' ' + (counts[k] || 0) + '</button>'
+    ).join('');
+
+    $('#compareLead').innerHTML = '기준선(전체 평균)은 <b>' + pct(base) + '</b> (' + d.baseline.pooled.hits + '/' + d.baseline.pooled.n + '). 막대가 점선보다 길면 평균을 웃도는 신호입니다. ' +
+      '<span class="kind-badge k-single">단일</span> 신호와 <span class="kind-badge k-combo">결합</span> 교차 신호를 적중률 순으로 비교합니다.';
+
+    const list = f === 'all' ? items : items.filter((x) => x.kind === f);
+    bars.innerHTML = list.length ? list.map((it) => compareRowHtml(it, base)).join('')
+      : '<div class="empty">조건에 맞는 채점 완료 신호가 아직 없습니다.</div>';
+
+    const pendFiltered = f === 'all' ? pend : pend.filter((x) => x.kind === f);
+    const pendCombos = pendFiltered.filter((x) => x.kind === 'combo');
+    const pendSingles = pendFiltered.filter((x) => x.kind === 'single');
+    let pendHtml = '';
+    if (pendCombos.length || pendSingles.length) {
+      pendHtml += '<div class="cmp-pending-title">⏳ 표본 축적 중 (채점 0건)</div>';
+      if (pendCombos.length) {
+        pendHtml += '<div class="cmp-pend-chips">' + pendCombos.map((it) =>
+          '<span class="pend-chip">' + kindBadge(it) + ' <span>' + esc(it.label) + '</span></span>'
+        ).join('') + '</div>';
+      }
+      if (pendSingles.length) {
+        pendHtml += '<div class="pend-singles">단일: ' + pendSingles.map((it) => esc(it.label)).join(' · ') + '</div>';
+      }
+    }
+    $('#comparePending').innerHTML = pendHtml;
+
+    const src = cmp.sources || [];
+    $('#compareSources').innerHTML = src.map((s) => {
+      const hasPct = s.pct != null;
+      return '<span class="src-pill' + (s.isBaseline ? ' is-base' : '') + '" title="' + esc(s.label + ' · ' + s.detail) + '">' +
+        '<span>' + esc(s.emoji + ' ' + s.name) + '</span>' +
+        (hasPct ? '<b class="' + rateCls(s.pct, base) + '">' + pct(s.pct) + '</b><span class="dim">(' + s.hits + '/' + s.n + ')</span>'
+          : '<span class="warn">' + (s.key === 'prophet' ? '채점 전' : '채점 제외') + '</span>') +
+        '<span class="sp-detail">' + esc(s.detail) + '</span></span>';
+    }).join('');
+
+    $('#compareNote').innerHTML = '※ 단일 = 조건 1개, 결합 = 조건 2·3개 교차(📡 파생 레이더 · 🛡️ 크래시 레이더 · 🔮 예언자 섹터 기상 · 옵션 벽). 채점 ' +
+      esc(d.baseline.minSample || 10) + '건 이상만 진한 막대, 미만은 빗금(참고용)입니다. 세부 표는 ② 신호 조합 랭킹에 있습니다.';
+  }
+
   /* ---------------- render all ---------------- */
   function renderAll() {
     if (!state.data) return;
     renderMeta();
     renderDash();
+    renderTrend();
+    renderCompare();
     renderCombos();
     renderRecent();
     renderSymbols();
@@ -609,6 +878,23 @@
         if (cur) setActiveTab(cur);
       });
     }, { passive: true });
+
+    // chart: compare chips + trend pointer
+    const cmpChips = $('#compareChips');
+    if (cmpChips) cmpChips.addEventListener('click', (e) => {
+      const b = e.target.closest('.chip');
+      if (!b) return;
+      state.compareFilter = b.dataset.kind || 'all';
+      renderCompare();
+    });
+    bindTrendEvents();
+    let resizeTimer = null;
+    window.addEventListener('resize', () => {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(() => {
+        if (state.data && $('#trendChart')) renderTrend(state.trendIdx);
+      }, 150);
+    });
 
     // combo chips
     $('#comboChips').addEventListener('click', (e) => {

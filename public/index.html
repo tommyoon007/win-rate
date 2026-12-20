@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#070b12">
-<meta name="description" content="6개 주식·시장 앱(파생 레이더·예언자·크래시 레이더·퀀트투자·종목 레이더·MNAV)의 예측 기록과 실제 결과를 한눈에 모아 보는 통합 승률표. 신호 조합별 적중률과 최근 채점 내역을 매일 자동 갱신합니다.">
+<meta name="description" content="6개 주식·시장 앱(파생 레이더·예언자·크래시 레이더·퀀트투자·종목 레이더·MNAV)의 예측 기록과 실제 결과를 한눈에 모아 보는 통합 승률표. 일별·누적 승률 추이 그래프와 단일 신호·결합 신호 적중률 비교, 최근 채점 내역을 매일 자동 갱신합니다.">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="🏆 승률표">
@@ -12,7 +12,7 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=1">
+<link rel="stylesheet" href="/styles.css?v=2">
 </head>
 <body>
 <div class="wrap">
@@ -49,6 +49,41 @@
         <div class="hero-stats" id="heroStats"></div>
         <div class="hero-note" id="heroNote"></div>
       </div>
+
+      <!-- 📈 승률 추이 그래프 -->
+      <div class="card chart-card" id="trendCard">
+        <div class="card-head">
+          <h2>📈 누적·일별 승률 추이 <small class="head-sub">결과 확정일 기준</small></h2>
+          <div class="chart-legend" aria-hidden="true">
+            <span><i class="lg-line"></i>누적</span>
+            <span><i class="lg-bar day"></i>일별</span>
+            <span><i class="lg-dash"></i>50% 기준선</span>
+          </div>
+        </div>
+        <div class="chart-box" id="trendChart"></div>
+        <div class="trend-readout" id="trendReadout"></div>
+        <p class="foot-note" id="trendNote">점을 누르거나 좌우로 끌어 날짜별 일별·누적 승률을 볼 수 있습니다. 누적 승률은 그날까지 확정된 모든 채점 결과(3·5거래일 합산) 기준입니다.</p>
+      </div>
+
+      <!-- 📊 승률 비교 그래프 -->
+      <div class="card chart-card" id="compareCard">
+        <div class="card-head">
+          <h2>📊 승률 비교 <small class="head-sub">단일 신호 vs 결합 신호</small></h2>
+        </div>
+        <p class="lead" id="compareLead"></p>
+        <div class="chips cmp-chips" id="compareChips" role="tablist" aria-label="신호 유형"></div>
+        <div class="cmp-legend" aria-hidden="true">
+          <span><i class="lg-bar solid"></i>표본 10건 이상</span>
+          <span><i class="lg-bar hatched"></i>10건 미만(참고)</span>
+          <span><i class="lg-vline"></i>전체 평균 기준선</span>
+        </div>
+        <div class="cmp-bars" id="compareBars"></div>
+        <div class="cmp-pending" id="comparePending"></div>
+        <div class="cmp-src-head">출처 앱별 현황</div>
+        <div class="cmp-sources" id="compareSources"></div>
+        <p class="foot-note" id="compareNote"></p>
+      </div>
+
       <div class="app-grid" id="appGrid"></div>
     </section>
 
@@ -138,6 +173,6 @@
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/app.js?v=1"></script>
+<script src="/app.js?v=2"></script>
 </body>
 </html>
