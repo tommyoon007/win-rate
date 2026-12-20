@@ -13,7 +13,7 @@
     section: 'winrate:section'
   };
   const RECENT_PAGE = 12;
-  const APP_EMOJI = { derivatives: '📡', crash: '🛡️', prophet: '🔮', quant: '📊', radar: '📈', mnav: '🪙' };
+  const APP_EMOJI = { derivatives: '📡', crash: '🛡️', prophet: '🔮', quant: '📊', radar: '📈', mnav: '🪙', miniapp: '🧩' };
 
   const state = {
     data: null,
@@ -431,6 +431,7 @@
     const rd = d.apps.radar;
     const mn = d.apps.mnav;
     const dr = d.apps.derivatives;
+    const mi = d.apps.miniapp || {};
     const base = d.baseline.pooledPct;
     const liveCrash = state.live && state.live.crashRisk != null ? state.live.crashRisk : null;
     const crashScore = liveCrash != null ? liveCrash : cr.score;
@@ -570,19 +571,43 @@
       '</div>'
     ].join('');
 
-    $('#ctxGrid').innerHTML = crashCard + prophetCard + quantCard + radarCard + mnavCard + derivSnapCard;
+    const mSemi = mi.semiconductor || {};
+    const mRad = mi.movingAverageRadar || {};
+    const mNews = mi.newsSurge || {};
+    const mBrief = mi.marketBriefing || {};
+    const mCnt = mRad.countsTickers || {};
+    const c150 = mCnt.d150 || {}, c300 = mCnt.d300 || {};
+    const mHist = mi.historyDates || {};
+    const surgeTxt = (mNews.recentSurges || []).map((s) => s.ticker + (s.flag ? ' ' + s.flag : '')).join(' · ') || '없음';
+    const miniCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">🧩 미니앱 4종 신호</div><span class="ctx-date">' + esc(mi.updatedAtKst || '—') + '</span></div>',
+      '  <div class="kv">',
+      '    <div class="kv-cell"><div class="kv-l">🔌 반도체 현물가 <span class="dim">(' + esc(mSemi.asof || '—') + ')</span></div><div class="kv-v ' + (mSemi.signal === '상승' ? 'good' : mSemi.signal === '하락' ? 'neg' : '') + '">' + esc(mSemi.signal || '—') + ' <span class="dim">' + signed(mSemi.score, 2) + '</span></div></div>',
+      '    <div class="kv-cell"><div class="kv-l">📡 150일선 근접 <span class="dim">(' + esc(mRad.dataDate || '—') + ')</span></div><div class="kv-v">상승근접 ' + (c150.S || 0) + ' · 하락근접 ' + (c150.H || 0) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">📡 300일선 근접</div><div class="kv-v">상승근접 ' + (c300.S || 0) + ' · 하락근접 ' + (c300.H || 0) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">🗂️ 뉴스 급증 <span class="dim">(' + esc(mNews.asof || '—') + ')</span></div><div class="kv-v">' + esc(surgeTxt) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">📈 증시 브리핑 심리 <span class="dim">(' + esc(mBrief.asof || '—') + ')</span></div><div class="kv-v ' + (mBrief.tone === '긍정' ? 'good' : mBrief.tone === '부정' ? 'neg' : '') + '">' + esc(mBrief.tone || '—') + ' <span class="dim">' + signed(mBrief.toneScore, 2) + '</span></div></div>',
+      '    <div class="kv-cell"><div class="kv-l">브리핑 vs 실제 흐름</div><div class="kv-v">' + esc(mBrief.moodVsFlow || '—') + '</div></div>',
+      '  </div>',
+      '  <div class="app-facts"><span class="fact">이평선 ' + (mRad.count || '—') + '종목(+지수 ' + (mRad.extraCount || 0) + ')</span><span class="fact">히스토리 반도체 ' + (mHist.semiconductor || 0) + '일 · 뉴스 ' + (mHist.news || 0) + '일 · 브리핑 ' + (mHist.briefing || 0) + '일</span></div>',
+      '  <div class="src-note">' + esc(mi.briefDetail || '') + ' · 개인정보 없는 공개 시장 신호만 사용</div>',
+      '</div>'
+    ].join('');
+
+    $('#ctxGrid').innerHTML = crashCard + prophetCard + quantCard + radarCard + mnavCard + derivSnapCard + miniCard;
   }
 
   /* ---------------- footer: rules & sources ---------------- */
   function renderRules() {
     const d = state.data;
     const r = d.rules || {};
-    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV' };
+    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV', miniapp: '🧩 미니앱 4종 교차' };
     $('#rulesBox').innerHTML = Object.keys(labels).filter((k) => r[k]).map((k) =>
       '<div class="rule-item"><b>' + labels[k] + '</b> — ' + esc(r[k]) + '</div>'
     ).join('');
 
-    const srcLabels = { derivatives: '파생 레이더 predictions', prophet_history: '예언자 forecast_history', prophet_sectors: '예언자 sectors', crash: 'market-crash-alert data', quant: '퀀트투자 quant_data', radar: '종목 레이더 radar', mnav: 'MNAV data' };
+    const srcLabels = { derivatives: '파생 레이더 predictions', prophet_history: '예언자 forecast_history', prophet_sectors: '예언자 sectors', crash: 'market-crash-alert data', quant: '퀀트투자 quant_data', radar: '종목 레이더 radar', mnav: 'MNAV data', miniapp: '예언자 miniapp_signals(미니앱 4종)' };
     $('#srcList').innerHTML = (d.sources || []).map((s) => {
       const cls = s.live ? 'ok' : s.ok ? 'warn' : 'neg';
       const stateTxt = s.live ? '라이브' : s.ok ? '로컬 대체' : '실패';
@@ -848,7 +873,7 @@
         '<span class="sp-detail">' + esc(s.detail) + '</span></span>';
     }).join('');
 
-    $('#compareNote').innerHTML = '※ 단일 = 조건 1개, 결합 = 조건 2·3개 교차(📡 파생 레이더 · 🛡️ 크래시 레이더 · 🔮 예언자 섹터 기상 · 옵션 벽). 채점 ' +
+    $('#compareNote').innerHTML = '※ 단일 = 조건 1개, 결합 = 조건 2·3개 교차(📡 파생 레이더 · 🛡️ 크래시 레이더 · 🔮 예언자 섹터 기상 · 옵션 벽 · 🧩 미니앱 4종). 채점 ' +
       esc(d.baseline.minSample || 10) + '건 이상만 진한 막대, 미만은 빗금(참고용)입니다. 세부 표는 ② 신호 조합 랭킹에 있습니다.';
   }
 

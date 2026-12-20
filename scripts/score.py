@@ -12,6 +12,7 @@
   · quant-investing    data/quant_data.json       퀀트 선행 TOP·교차 컨텍스트(현재 스냅샷)
   · stock-radar        data/radar.json            보유 29종목 150·300일/주선 위치
   · mnav               data.json (+ forecast_history.cross.mnav)  BTC·MSTR mNAV 요약
+  · prophet            data/miniapp_signals.json   🧩 Pickle 미니앱 4종 브리지(반도체 현물가·이평선 레이더·종목 뉴스 급증·증시 브리핑 심리)
 
 채점 규칙은 README.md 에 공개한다. 한도 소모 0 — 표준 라이브러리만 사용.
 """
@@ -40,6 +41,7 @@ NEUTRAL_BAND_PCT = 1.0   # 예언자 '보합' 방향 적중 허용 밴드(3거�
 PROPHET_HORIZON = 3
 PUT_WALL_SUPPORT_PCT = 5.0  # 풋 벽 지지: 현재가가 풋 벽 위 0~5%
 CALL_WALL_ROOM_PCT = 3.0    # 콜 벽 여유: 현재가에서 콜 벽까지 3% 이상
+TRIPLE_TOL_PCT = 1.5        # 3중 합류: VPOC·옵션벽 가격대 ±1.5% 안에 150·300일선이 함께 있는지
 
 SIBLINGS = ROOT.parent
 SOURCES = {
@@ -74,6 +76,11 @@ SOURCES = {
         "url": "https://tommyoon007.github.io/mnav/data.json",
         "fallbacks": [SIBLINGS / "mnav" / "data.json"],
     },
+    "miniapp": {
+        "url": "https://prophet-383.pages.dev/data/miniapp_signals.json",
+        "fallbacks": [SIBLINGS / "prophet" / "public" / "data" / "miniapp_signals.json",
+                      SIBLINGS / "prophet" / "data" / "miniapp_signals.json"],
+    },
 }
 
 APP_URLS = {
@@ -83,6 +90,7 @@ APP_URLS = {
     "quant": "https://tommyoon007.github.io/quant-investing/",
     "radar": "https://tommyoon007.github.io/stock-radar/",
     "mnav": "https://tommyoon007.github.io/mnav/",
+    "miniapp": "https://prophet-383.pages.dev/",
 }
 
 MARKET_LABEL = {"us": "미국", "kr": "한국"}
@@ -95,6 +103,7 @@ APP_META = {
     "quant": {"name": "퀀트투자", "emoji": "📊"},
     "radar": {"name": "종목 레이더", "emoji": "📈"},
     "mnav": {"name": "MNAV", "emoji": "🪙"},
+    "miniapp": {"name": "미니앱 4종", "emoji": "🧩"},
 }
 
 # 파생 레이더 snapshot.mjs 의 종목 → 예언자 섹터 매핑(SECTOR_ALIAS)과 동일한 규칙
@@ -455,8 +464,70 @@ def sector_for(market, symbol, alias):
     return alias.get(sym)
 
 
-def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date=None):
+# ---------------------------------------------------------------------------
+# 🧩 Pickle 미니앱 4종 브리지 — date별 히스토리 조회
+# ---------------------------------------------------------------------------
+def _mini_series(doc, key):
+    h = (doc or {}).get("history") or {}
+    arr = h.get(key) or []
+    return sorted([e for e in arr if isinstance(e, dict) and e.get("date")], key=lambda e: str(e.get("date")))
+
+
+def _date_diff_days(a, b):
+    try:
+        da = dt.date.fromisoformat(str(a)[:10])
+        db = dt.date.fromisoformat(str(b)[:10])
+        return (da - db).days
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _mini_at(series, date, max_age=10):
+    """date 이하 가장 최근 기록 1건. max_age일보다 오래된 기록이면 None."""
+    if not series or not date:
+        return None
+    best = None
+    for e in series:
+        if str(e.get("date")) <= str(date):
+            best = e
+        else:
+            break
+    if not best:
+        return None
+    age = _date_diff_days(date, best.get("date"))
+    if age is not None and age > max_age:
+        return None
+    return best
+
+
+def _radar_cell(entry, symbol):
+    if not entry:
+        return None
+    sym = str(symbol or "").upper()
+    for k in ("tickers", "extra"):
+        cell = (entry.get(k) or {}).get(sym)
+        if cell is not None:
+            return cell
+    return None
+
+
+def _radar_codes(cell):
+    """{'c':[4코드],'ma':[4선가격]} 신형 또는 [4코드] 구형 히스토리 셀 → (codes, mas)."""
+    if isinstance(cell, dict):
+        return list(cell.get("c") or []), list(cell.get("ma") or [])
+    if isinstance(cell, list):
+        return list(cell), []
+    return [], []
+
+
+def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date=None, miniapp_doc=None):
     preds = [p for p in (pred_doc or {}).get("predictions") or [] if isinstance(p, dict)]
+    mini = {
+        "radar": _mini_series(miniapp_doc, "radar"),
+        "news": _mini_series(miniapp_doc, "news"),
+        "semi": _mini_series(miniapp_doc, "semiconductor"),
+        "briefing": _mini_series(miniapp_doc, "briefing"),
+    }
     for p in preds:
         mc = p.get("macroContext") or {}
         crash = (mc.get("crash") or {}).get("score")
@@ -492,6 +563,37 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
         p["_vpoc_label"] = conf.get("label")
         # 📰↔📈 뉴스/주가 괴리 (예언자 섹터 스냅샷)
         p["_divergence"] = ((divergence_by_date or {}).get(p.get("asOf")) or {}).get(sid) if sid else None
+        # 🧩 Pickle 미니앱 4종 교차 신호 (기록일 asOf 기준 히스토리 조회)
+        # 📡 이평선 레이더 — 종목별 150·300일/주선 위치 + '옵션벽 + 매물대 + 150/300일선 3중 합류'
+        ma_entry = _mini_at(mini["radar"], p.get("asOf"), 10)
+        cell = _radar_cell(ma_entry, p.get("symbol")) if ma_entry else None
+        codes, mas = _radar_codes(cell)
+        p["_ma"] = {"date": (ma_entry or {}).get("date"), "codes": codes, "mas": mas} if cell is not None else None
+        triple = False
+        if p["_vpoc_conf"] and cell is not None:
+            conf = ((p.get("vpoc") or {}).get("confluence") or {})
+            wall = p.get("putWall") if conf.get("support") else (p.get("callWall") if conf.get("resistance") else None)
+            try:
+                wallf = float(wall) if wall else None
+            except (TypeError, ValueError):
+                wallf = None
+            if wallf:
+                for i in (0, 1):  # d150 · d300
+                    m = mas[i] if i < len(mas) else None
+                    try:
+                        if m is not None and abs(float(m) / wallf - 1.0) * 100.0 <= TRIPLE_TOL_PCT:
+                            triple = True
+                            break
+                    except (TypeError, ValueError, ZeroDivisionError):
+                        continue
+        p["_triple"] = bool(triple)
+        # 🗂️ 종목 뉴스_앨범 — 기록일 당일 종목 뉴스 급증 플래그
+        news_entry = _mini_at(mini["news"], p.get("asOf"), 0)
+        nk = (((news_entry or {}).get("tickers") or {}).get(str(p.get("symbol") or "").upper())) if news_entry else None
+        p["_news_surge"] = bool(isinstance(nk, dict) and nk.get("surge"))
+        # 🔌 반도체 현물가 추세(기록일 기준, 7일 이내) · 📈 증시 브리핑 심리(기록일 기준, 7일 이내)
+        p["_semi"] = (_mini_at(mini["semi"], p.get("asOf"), 7) or {}).get("signal")
+        p["_briefing"] = _mini_at(mini["briefing"], p.get("asOf"), 7)
 
     def row_for(p, h):
         sc = (p.get("scores") or {}).get(str(h))
@@ -581,6 +683,8 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
         "vpocSupport": sum(1 for p in latest if p.get("_vpoc_support")),
         "vpocResist": sum(1 for p in latest if p.get("_vpoc_resist")),
         "divergence": sum(1 for p in latest if p.get("_divergence")),
+        "maTripleConfluence": sum(1 for p in latest if p.get("_triple")),
+        "newsSurge": sum(1 for p in latest if p.get("_news_surge")),
     }
 
     graded_preds = sum(1 for p in preds if (p.get("scores") or {}).get("3") or (p.get("scores") or {}).get("5"))
@@ -684,6 +788,23 @@ def combo_defs():
              detail="예언자 섹터 뉴스와 주가 엇갈림 (바닥 매집·고점 물량 소화)",
              apps=["prophet", "derivatives"], signalCount=2, keepEmpty=True,
              test=lambda p: bool(p.get("_divergence"))),
+        # --- 2026-12-20 Pickle 미니앱 4종 교차 신호 (표본 0건이어도 '표본 축적 중'으로 항상 노출) ---
+        dict(id="mini_semi_spot_up", label="반도체 현물가 상승", group="macro",
+             detail="🔌 반도체 가격 추적: DDR5·DDR4·NAND 현물가 추세 '상승' (3일 연속↑ 또는 5일 +3%↑)",
+             apps=["miniapp", "prophet"], signalCount=1, keepEmpty=True,
+             test=lambda p: p.get("_semi") == "상승"),
+        dict(id="triple_confluence", label="옵션벽 + 매물대 + 150/300일선 3중 합류", group="option",
+             detail="VPOC가 풋/콜 벽과 1% 안 겹치고 같은 가격대(±1.5%)에 150·300일선 합류",
+             apps=["miniapp", "derivatives"], signalCount=3, keepEmpty=True,
+             test=lambda p: bool(p.get("_triple"))),
+        dict(id="mini_news_surge", label="개별종목 뉴스 급증", group="macro",
+             detail="🗂️ 종목 뉴스_앨범: 기록일 뉴스가 평소의 2배·3건 이상으로 급증",
+             apps=["miniapp"], signalCount=1, keepEmpty=True,
+             test=lambda p: bool(p.get("_news_surge"))),
+        dict(id="mini_briefing_mood", label="증시 브리핑 심리 긍정", group="macro",
+             detail="📈 매일 증시_브리핑: 기록일 미국장 마감 브리핑 심리 톤 '긍정'",
+             apps=["miniapp"], signalCount=1, keepEmpty=True,
+             test=lambda p: (p.get("_briefing") or {}).get("tone") == "긍정"),
     ]
 
 
@@ -761,7 +882,7 @@ def build_daily_trend(rows):
     return out
 
 
-def build_comparison(combos, deriv_section, prophet_section, baseline_pooled, graded_rows):
+def build_comparison(combos, deriv_section, prophet_section, baseline_pooled, graded_rows, miniapp_section=None):
     """막대그래프용: 단일 신호 vs 결합 신호(2·3개 교차) 승률 + 출처 앱별 현황."""
     items, pending = [], []
     for c in combos:
@@ -811,6 +932,9 @@ def build_comparison(combos, deriv_section, prophet_section, baseline_pooled, gr
          "pct": None, "n": 0, "hits": 0, "sampleOk": False, "detail": "일별 예측 이력 없음 · 현재 스냅샷만"},
         {"key": "mnav", "emoji": "🪙", "name": "MNAV", "label": "BTC·MSTR 지표",
          "pct": None, "n": 0, "hits": 0, "sampleOk": False, "detail": "예측 이력 없음 · 현재 지표만"},
+        {"key": "miniapp", "emoji": "🧩", "name": "미니앱 4종", "label": "반도체 현물·이평선·뉴스·브리핑",
+         "pct": None, "n": 0, "hits": 0, "sampleOk": False,
+         "detail": (miniapp_section or {}).get("briefDetail") or "신호 4종 추적 · 표본 축적 중"},
     ]
     return {
         "baseline": {"pct": baseline_pooled.get("pct"), "n": baseline_pooled.get("n"), "hits": baseline_pooled.get("hits")},
@@ -904,6 +1028,41 @@ def build_mnav_section(mnav_doc, prophet_history_doc):
     }
 
 
+def build_miniapp_section(doc):
+    """🧩 Pickle 미니앱 4종 브리지 — 현재 신호 스냅샷(승률표 컨텍스트 카드용)."""
+    d = doc or {}
+    semi = d.get("semiconductor") or {}
+    radar = d.get("moving_average_radar") or {}
+    news = d.get("news_surge") or {}
+    brief = d.get("market_briefing") or {}
+    surges = []
+    for tk, t in (news.get("tickers") or {}).items():
+        if isinstance(t, dict) and t.get("surge_age_days") is not None and t["surge_age_days"] <= 3:
+            surges.append({"ticker": tk, "date": t.get("last_surge_date"), "flag": t.get("last_surge_flag"),
+                           "n": t.get("last_surge_n"), "tone": t.get("last_surge_tone")})
+    hist = d.get("history") or {}
+    return {
+        "key": "miniapp", "name": "미니앱 4종", "emoji": "🧩", "url": APP_URLS["miniapp"],
+        "updatedAtKst": d.get("updated_at_kst"),
+        "semiconductor": {"asof": semi.get("asof"), "signal": semi.get("signal"), "score": semi.get("score"),
+                          "summary": semi.get("summary")},
+        "movingAverageRadar": {"dataDate": radar.get("data_date"), "count": radar.get("count"),
+                               "extraCount": radar.get("extra_count"), "countsTickers": radar.get("counts_tickers"),
+                               "summary": radar.get("summary")},
+        "newsSurge": {"asof": news.get("asof"), "count": news.get("count"),
+                      "recentSurges": surges, "summary": news.get("summary")},
+        "marketBriefing": {"asof": brief.get("asof"), "tone": brief.get("tone"), "toneScore": brief.get("tone_score"),
+                           "moodVsFlow": brief.get("mood_vs_flow"), "indexAvgPct": brief.get("index_avg_pct"),
+                           "vixChgPct": brief.get("vix_chg_pct"), "macroFlowDirection": brief.get("macro_flow_direction"),
+                           "summary": brief.get("summary")},
+        "historyDates": {"semiconductor": len(hist.get("semiconductor") or []), "radar": len(hist.get("radar") or []),
+                         "news": len(hist.get("news") or []), "briefing": len(hist.get("briefing") or [])},
+        "briefDetail": (f"반도체 {semi.get('signal') or '—'} · 이평선 {radar.get('count') or '—'}종목 · "
+                        f"뉴스 급증 {len(surges)}종목 · 브리핑 {brief.get('tone') or '—'}"),
+        "note": "Pickle 미니앱 4종(🔌 반도체 가격 추적 · 📡 이평선 레이더 · 🗂️ 종목 뉴스_앨범 · 📈 매일 증시_브리핑)이 예약 작업으로 내보낸 공개 신호(prophet/data/miniapp_signals.json)입니다. 개인정보 없이 티커·가격·추세·건수·심리 톤만 담고, 기록일(asOf) 이하 가장 최근 히스토리로 파생 레이더 예측에 붙여 채점합니다.",
+    }
+
+
 # ---------------------------------------------------------------------------
 # 메인
 # ---------------------------------------------------------------------------
@@ -928,6 +1087,7 @@ def main():
     quant_doc = fetched.get("quant") or {}
     radar_doc = fetched.get("radar") or {}
     mnav_doc = fetched.get("mnav") or {}
+    miniapp_doc = fetched.get("miniapp") or {}
 
     crash_section, crash_by_date, band_by_date = build_crash_section(crash_doc, sectors_doc)
     prophet_section, prophet_rows, weather_by_date, divergence_by_date = build_prophet_section(sectors_doc, history_doc)
@@ -935,7 +1095,7 @@ def main():
     sec_meta = {s["id"]: s for s in prophet_section["sectors"]}
     (deriv_section, dr_rows, symbols, preds,
      overall_h3, overall_h5, overall_pooled) = build_derivatives_section(
-        pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date)
+        pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date, miniapp_doc)
 
     baseline_pct = overall_pooled.get("pct")
     combos = build_combos(preds, baseline_pct)
@@ -949,8 +1109,9 @@ def main():
         return (1, -_iso_key(row.get("asOf")), row.get("horizon") or 0, row.get("appLabel") or "")
     recent.sort(key=sort_key)
     daily_trend = build_daily_trend(recent)
+    miniapp_section = build_miniapp_section(miniapp_doc)
     comparison = build_comparison(combos, deriv_section, prophet_section, overall_pooled,
-                                  [r for r in recent if r["status"] in ("hit", "miss")])
+                                  [r for r in recent if r["status"] in ("hit", "miss")], miniapp_section)
 
     quant_section = build_quant_section(quant_doc)
     radar_section = build_radar_section(radar_doc)
@@ -980,6 +1141,7 @@ def main():
             "quant": quant_section,
             "radar": radar_section,
             "mnav": mnav_section,
+            "miniapp": miniapp_section,
         },
         "combos": combos,
         "dailyTrend": daily_trend,
@@ -994,6 +1156,7 @@ def main():
             "crash": crash_section["formulaNote"],
             "quant": quant_section["note"],
             "mnav": mnav_section["note"],
+            "miniapp": miniapp_section["note"],
         },
     }
 
@@ -1009,6 +1172,8 @@ def main():
     print(f"  뉴스/주가 괴리: 추적 {dvp.get('tracked', 0)}건 (🟢 바닥 매집 {dvp.get('accumulation', {}).get('tracked', 0)} · 🔴 고점 물량 {dvp.get('distribution', {}).get('tracked', 0)}) · 채점 {dvp.get('graded', 0)}건 → {dvp.get('statusText')}")
     print(f"크래시: {crash_section['score']} ({crash_section['bandLabel']}·{crash_section['statusText']}) · VIX {crash_section['vix']} · 6거래일 변화 {crash_section['change']}")
     print(f"종목 성적표: {len(symbols)}종목 · 최근 채점/대기 행 {len(recent)}개")
+    mip = miniapp_section
+    print(f"미니앱 4종: {mip['briefDetail']} · 추적 {mip['historyDates']}")
     if daily_trend:
         lt = daily_trend[-1]
         print(f"승률 추이: {len(daily_trend)}일 · 최신 {lt['date']} 일별 {lt['dailyWinRate']}% ({lt['hitCount']}/{lt['scoredCount']}) · 누적 {lt['cumulativeWinRate']}% ({lt['cumulativeHits']}/{lt['cumulativeCount']})")
