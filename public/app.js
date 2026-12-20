@@ -1,0 +1,774 @@
+/* 🏆 승률표 — 정적 data/winrate.json 로드 + 필요 시 라이브 보충(예언자 forecast_history.json) */
+(function () {
+  'use strict';
+
+  const DATA_URL = './data/winrate.json';
+  const LIVE_URL = 'https://prophet-383.pages.dev/data/forecast_history.json';
+  const LS = {
+    theme: 'winrate:theme',
+    combo: 'winrate:comboFilter',
+    status: 'winrate:recentStatus',
+    app: 'winrate:recentApp',
+    sort: 'winrate:symSort',
+    section: 'winrate:section'
+  };
+  const RECENT_PAGE = 12;
+
+  const state = {
+    data: null,
+    comboFilter: 'all',
+    recentStatus: 'all',
+    recentApp: 'all',
+    recentLimit: RECENT_PAGE,
+    symbolSort: 'rate',
+    live: null,
+    loading: false
+  };
+
+  const $ = (sel, el) => (el || document).querySelector(sel);
+  const $$ = (sel, el) => Array.prototype.slice.call((el || document).querySelectorAll(sel));
+  const esc = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const num = (v, d) => (v == null || isNaN(Number(v)) ? '—' : Number(v).toFixed(d == null ? 2 : d));
+  const pct = (v, d) => (v == null || isNaN(Number(v)) ? '—' : Number(v).toFixed(d == null ? 1 : d) + '%');
+  const signed = (v, d) => (v == null || isNaN(Number(v)) ? '—' : (Number(v) > 0 ? '+' : '') + Number(v).toFixed(d == null ? 2 : d));
+  const flag = (m) => (m === 'kr' ? '🇰🇷' : m === 'us' ? '🇺🇸' : '');
+  const comma = (v) => (v == null || isNaN(Number(v)) ? '—' : Number(v).toLocaleString('en-US'));
+  const shortDate = (s) => (s ? String(s).slice(5, 10) : '—');
+
+  function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
+  function lsSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
+
+  let toastTimer = null;
+  function toast(msg) {
+    const el = $('#toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  }
+
+  function rateCls(p, baseline) {
+    if (p == null) return 'dim';
+    const b = baseline == null ? 28.8 : baseline;
+    if (p >= 50) return 'good';
+    if (p >= Math.max(b, 35)) return 'gold';
+    if (p >= b) return '';
+    return 'neg';
+  }
+
+  function crashCls(score) {
+    if (score == null) return '';
+    if (score >= 62) return 'neg';
+    if (score >= 48) return 'warn';
+    if (score >= 34) return 'gold';
+    return 'good';
+  }
+
+  function dirHtml(d) {
+    if (d === '상향') return '<span class="sector-dir dir-up">▲ 상향</span>';
+    if (d === '하향') return '<span class="sector-dir dir-down">▼ 하향</span>';
+    return '<span class="sector-dir dir-flat">▬ 보합</span>';
+  }
+
+  /* ---------------- header / meta ---------------- */
+  function renderMeta() {
+    const d = state.data;
+    const el = $('#metaRow');
+    if (!d) return;
+    const okCount = (d.sources || []).filter((s) => s.ok).length;
+    const liveCount = (d.sources || []).filter((s) => s.live).length;
+    const bits = [];
+    bits.push('<span class="pill ok"><i class="dot"></i>기준 ' + esc(d.generatedAtKst) + '</span>');
+    bits.push('<span class="pill">' + liveCount + '/' + okCount + '개 소스 라이브 수집</span>');
+    bits.push('<span class="pill">채점 ' + esc(d.summary.gradedRows) + '행 · 대기 ' + esc(d.summary.pendingRows) + '행</span>');
+    if (state.live) {
+      bits.push('<span class="pill live"><i class="dot accent"></i>라이브 확인 ' + esc(state.live.atLabel) +
+        (state.live.crashRisk != null ? ' · 크래시 ' + esc(state.live.crashRisk) : '') + '</span>');
+    }
+    el.innerHTML = bits.join('');
+  }
+
+  /* ---------------- ① dashboard ---------------- */
+  function renderDash() {
+    const d = state.data;
+    const s = d.summary;
+    const base = d.baseline.pooledPct;
+    const h3 = s.h3, h5 = s.h5, po = s.pooled;
+    const dr = d.apps.derivatives;
+
+    $('#heroStats').innerHTML = [
+      '<div class="hero-stat">',
+      '  <div class="hero-lbl">3거래일 적중률</div>',
+      '  <div class="hero-num ' + (h3.pct == null ? 'dim' : rateCls(h3.pct, base)) + '">' + pct(h3.pct) + '</div>',
+      '  <div class="hero-sub">' + h3.hits + '/' + h3.n + ' 적중 · Brier ' + num(h3.meanBrier, 4) + '</div>',
+      '</div>',
+      '<div class="hero-stat">',
+      '  <div class="hero-lbl">5거래일 적중률</div>',
+      '  <div class="hero-num ' + (h5.pct == null ? 'dim' : rateCls(h5.pct, base)) + '">' + pct(h5.pct) + '</div>',
+      '  <div class="hero-sub">' + h5.hits + '/' + h5.n + ' 적중 · Brier ' + num(h5.meanBrier, 4) + '</div>',
+      '</div>',
+      '<div class="hero-stat">',
+      '  <div class="hero-lbl">전체 종합 <span class="dim">(3·5일 합산)</span></div>',
+      '  <div class="hero-num">' + pct(po.pct) + '</div>',
+      '  <div class="hero-sub">' + po.hits + '/' + po.n + ' · 평균 Brier ' + num(po.meanBrier, 4) + '</div>',
+      '</div>'
+    ].join('');
+
+    const brier = po.meanBrier;
+    const bench = d.baseline.brierRandomBenchmark || 0.6667;
+    let brierLine = '';
+    if (brier != null) {
+      brierLine = brier > bench
+        ? '평균 Brier <b>' + num(brier, 4) + '</b>은 3분류 균등 추측 기준(<b>' + num(bench, 3) + '</b>, 낮을수록 좋음)보다 아직 조금 높습니다 — 확률값 자체의 보정은 더 지켜볼 구간이에요.'
+        : '평균 Brier <b>' + num(brier, 4) + '</b>은 3분류 균등 추측 기준(<b>' + num(bench, 3) + '</b>, 낮을수록 좋음)보다 낮아 확률 보정이 작동하고 있습니다.';
+    }
+    const best = s.bestCombo;
+    const bestLine = best
+      ? ' 현재 가장 강한 조합은 <b>' + esc(best.label) + '</b> — 종합 <b class="good">' + pct(best.pct) + '</b> (' + best.hits + '/' + best.n + ', 기준선 대비 ' + signed(best.liftPp, 1) + '%p).'
+      : '';
+    $('#heroNote').innerHTML = '기준선(전체 종합) <b>' + pct(base) + '</b> · 파생 레이더 예측 <b>' + dr.totalRecords + '</b>건 중 <b>' + dr.gradedPredictions + '</b>건 채점 완료.' + bestLine + '<br>' + brierLine;
+
+    const cr = d.apps.crash;
+    const pr = d.apps.prophet;
+    const drUs = dr.byMarket && dr.byMarket.us;
+    const drKr = dr.byMarket && dr.byMarket.kr;
+    const liveCrash = state.live && state.live.crashRisk != null ? state.live.crashRisk : null;
+    const crashScore = liveCrash != null ? liveCrash : cr.score;
+    const dc = cr.change;
+    const dir = pr.directionCounts || {};
+
+    $('#appGrid').innerHTML = [
+      /* 파생 레이더 */
+      '<div class="app-card">',
+      '  <div class="app-top"><div class="app-name">📡 파생 레이더</div><a class="app-link" href="' + esc(dr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
+      '  <div class="app-sub">미국·한국 옵션 확률 예측 · ' + esc(dr.updatedAtKst || '—') + ' 갱신</div>',
+      '  <div class="kpi-row">',
+      '    <div class="kpi"><div class="kpi-num ' + rateCls(h3.pct, base) + '">' + pct(h3.pct) + '<small>3일</small></div><div class="kpi-lbl">' + h3.hits + '/' + h3.n + ' 적중</div></div>',
+      '    <div class="kpi-sep"></div>',
+      '    <div class="kpi"><div class="kpi-num ' + rateCls(h5.pct, base) + '">' + pct(h5.pct) + '<small>5일</small></div><div class="kpi-lbl">' + h5.hits + '/' + h5.n + ' 적중</div></div>',
+      '  </div>',
+      '  <div class="hbar"><span>3일</span><div class="bar-track"><div class="bar-fill" style="width:' + (h3.pct || 0) + '%"></div></div><span>' + pct(h3.pct) + '</span></div>',
+      '  <div class="hbar"><span>5일</span><div class="bar-track"><div class="bar-fill accent" style="width:' + (h5.pct || 0) + '%"></div></div><span>' + pct(h5.pct) + '</span></div>',
+      '  <div class="bar-cap"><span>Brier 3일 ' + num(h3.meanBrier, 3) + ' · 5일 ' + num(h5.meanBrier, 3) + '</span><span>기준 ' + pct(base) + '</span></div>',
+      '  <div class="app-facts">',
+      '    <span class="fact">예측 ' + dr.totalRecords + '건</span><span class="fact">채점 ' + dr.gradedPredictions + '건</span><span class="fact">대기 ' + dr.pendingPredictions + '건</span>',
+      drKr && drKr.h3.n ? '    <span class="fact">🇰🇷 3일 ' + pct(drKr.h3.pct) + '</span>' : '',
+      drUs && drUs.h3.n ? '    <span class="fact">🇺🇸 3일 ' + pct(drUs.h3.pct) + '</span>' : '',
+      '  </div>',
+      '</div>',
+
+      /* 예언자 */
+      '<div class="app-card">',
+      '  <div class="app-top"><div class="app-name">🔮 예언자</div><a class="app-link" href="' + esc(pr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
+      '  <div class="app-sub">15개 글로벌 섹터 기상·기대수익률 · ' + esc(pr.updatedAtKst || '—') + ' 갱신</div>',
+      '  <div class="kpi-row">',
+      '    <div class="kpi"><div class="kpi-num">' + pr.forecastCount + '<small>건</small></div><div class="kpi-lbl">누적 섹터 예상 (' + pr.historyRecords + '일 × ' + pr.sectorCount + '섹터)</div></div>',
+      '    <div class="kpi-sep"></div>',
+      '    <div class="kpi"><div class="kpi-num ' + (pr.graded ? rateCls(pr.pct, base) : 'dim') + '">' + (pr.graded ? pct(pr.pct) : '—') + '</div><div class="kpi-lbl">방향 적중률</div></div>',
+      '  </div>',
+      '  <div class="app-facts">',
+      pr.graded ? '' : '    <span class="tag warn">표본 축적 중(' + pr.pending + '건)</span>',
+      '    <span class="fact">▲ 상향 ' + (dir['상향'] || 0) + '</span><span class="fact">▬ 보합 ' + (dir['보합'] || 0) + '</span><span class="fact">▼ 하향 ' + (dir['하향'] || 0) + '</span>',
+      '    <span class="fact">☀️ 맑음 ' + pr.sunnyCount + '섹터</span><span class="fact">🌧️ 흐림 ' + pr.cloudyCount + '섹터</span>',
+      '  </div>',
+      '  <div class="bar-cap"><span>방향 채점: 기록 후 3거래일 가격 ±1% 기준</span></div>',
+      '</div>',
+
+      /* 크래시 레이더 */
+      '<div class="app-card">',
+      '  <div class="app-top"><div class="app-name">🛡️ 크래시 레이더</div><a class="app-link" href="' + esc(cr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
+      '  <div class="app-sub">미국 증시 폭락 조기경보 위험지수(0~100) · ' + esc(cr.updatedAtKst || '—') + '</div>',
+      '  <div class="kpi-row">',
+      '    <div class="kpi"><div class="kpi-num ' + crashCls(crashScore) + '">' + (crashScore == null ? '—' : crashScore) + '<small>/100</small></div><div class="kpi-lbl">' + esc(cr.bandLabel || '—') + ' · ' + esc(cr.statusText || '—') + '</div></div>',
+      '    <div class="kpi-sep"></div>',
+      dc ? '    <div class="kpi"><div class="kpi-num ' + (dc.delta <= 0 ? 'good' : 'neg') + '" style="font-size:19px">' + (dc.delta <= 0 ? '▼' : '▲') + ' ' + Math.abs(dc.delta) + '</div><div class="kpi-lbl">' + dc.days + '거래일 전 ' + dc.from + ' → 오늘</div></div>' : '',
+      '  </div>',
+      '  <div class="gauge">',
+      '    <div class="gauge-track">',
+      '      <div class="gauge-seg g-seg-0"></div><div class="gauge-seg g-seg-1"></div><div class="gauge-seg g-seg-2"></div><div class="gauge-seg g-seg-3"></div><div class="gauge-seg g-seg-4"></div>',
+      '    </div>',
+      '    <div class="gauge-mark" style="left:calc(' + Math.max(0, Math.min(100, crashScore || 0)) + '% - 1px)"></div>',
+      '    <div class="gauge-scale"><span>0 매우 낮음</span><span>관심</span><span>경계</span><span>고위험</span><span>위기 100</span></div>',
+      '  </div>',
+      '  <div class="app-facts">',
+      '    <span class="fact">VIX ' + num(cr.vix, 2) + '</span><span class="fact">VVIX ' + num(cr.vvix, 2) + '</span><span class="fact">HY OAS ' + num(cr.hyOas, 2) + '%</span>',
+      '    <span class="fact">신용 ' + num(cr.groups.credit && cr.groups.credit.score, 0) + '</span><span class="fact">시장 ' + num(cr.groups.market && cr.groups.market.score, 0) + '</span>',
+      liveCrash != null ? '    <span class="tag pos">라이브 ' + liveCrash + '</span>' : '',
+      '  </div>',
+      '</div>'
+    ].join('');
+  }
+
+  /* ---------------- ② combos ---------------- */
+  const COMBO_GROUPS = [['all', '전체'], ['expiry', '만기·시장'], ['macro', '거시·섹터'], ['option', '옵션·수급'], ['prob', '확률']];
+
+  function comboRateCell(st, c, base) {
+    if (!st || !st.n) {
+      return '<div class="rate-none">—</div><div class="rate-sub">' + (c.sampleOk ? '채점 없음' : '채점 대기') + '</div>';
+    }
+    const cls = c.sampleOk ? rateCls(st.pct, base) : 'muted';
+    return '<div class="rate-main ' + cls + '">' + pct(st.pct) + '</div><div class="rate-sub">' + st.hits + '/' + st.n + (c.sampleOk ? '' : ' 참고') + '</div>';
+  }
+
+  function renderCombos() {
+    const d = state.data;
+    const base = d.baseline.pooledPct;
+    const minN = d.baseline.minSample || 10;
+    $('#comboLead').innerHTML = '기준선은 <b>전체 종합 ' + pct(base) + '</b> (' + d.baseline.pooled.hits + '/' + d.baseline.pooled.n + '). 조합이 기준선보다 높으면 <b class="good">▲</b>, 낮으면 <b class="neg">▼</b>로 표시합니다. 채점 <b>' + minN + '건</b> 이상만 랭킹 자격을 주고, 그 미만은 <b class="warn">표본 축적 중</b>으로 솔직하게 남깁니다.';
+
+    const counts = {};
+    d.combos.forEach((c) => { counts[c.group] = (counts[c.group] || 0) + 1; });
+    $('#comboChips').innerHTML = COMBO_GROUPS.map(([g, label]) => {
+      const n = g === 'all' ? d.combos.length : (counts[g] || 0);
+      if (!n) return '';
+      return '<button class="chip' + (state.comboFilter === g ? ' is-on' : '') + '" type="button" data-group="' + g + '" role="tab" aria-selected="' + (state.comboFilter === g) + '">' + esc(label) + ' ' + n + '</button>';
+    }).join('');
+
+    const best = d.combos.find((c) => c.rank === 1);
+    const bestBox = $('#bestBox');
+    if (best) {
+      bestBox.classList.add('on');
+      bestBox.innerHTML = [
+        '<div class="best-top">🏅 현재 가장 강한 조합 <span class="dim">· 채점 ' + minN + '건 이상</span></div>',
+        '<div class="best-title">' + esc(best.label) + ' <span class="dim" style="font-weight:600;font-size:11.5px">(' + esc(best.detail) + ')</span></div>',
+        '<div class="best-meta">종합 <b class="good">' + pct(best.pooled.pct) + '</b> (' + best.pooled.hits + '/' + best.pooled.n + ') · 기준선 대비 <b class="good">' + signed(best.liftPp, 1) + '%p</b> · 원본 ' + best.n_records + '예측 · 3일 ' + pct(best.h3.pct) + ' (' + best.h3.hits + '/' + best.h3.n + ') · 5일 ' + pct(best.h5.pct) + ' (' + best.h5.hits + '/' + best.h5.n + ')</div>'
+      ].join('');
+    } else {
+      bestBox.classList.remove('on');
+      bestBox.innerHTML = '';
+    }
+
+    const list = state.comboFilter === 'all' ? d.combos : d.combos.filter((c) => c.group === state.comboFilter);
+    $('#comboBody').innerHTML = list.map((c) => {
+      const rankCls = c.rank ? (c.rank <= 3 ? ' r' + c.rank : '') : ' none';
+      const rankTx = c.rank ? String(c.rank) : '·';
+      let sub = '';
+      if (c.sampleOk) {
+        const lift = c.liftPp;
+        const liftHtml = lift == null ? '' : lift > 0
+          ? '<span class="lift-up">▲ +' + num(lift, 1) + '%p</span>'
+          : lift < 0 ? '<span class="lift-down">▼ ' + num(lift, 1) + '%p</span>' : '<span class="dim">– 0%p</span>';
+        sub = '종합 <b>' + pct(c.pooled.pct) + '</b> (' + c.pooled.hits + '/' + c.pooled.n + ') ' + liftHtml + ' · 원본 ' + c.n_records + '건';
+      } else {
+        const pendingTxt = c.statusText || ('표본 축적 중(' + c.n_records + '건)');
+        const ref = c.pooled && c.pooled.n ? ' · 참고 ' + pct(c.pooled.pct) + ' (' + c.pooled.hits + '/' + c.pooled.n + ')' : '';
+        sub = '<span class="acc">' + esc(pendingTxt) + '</span>' + ref;
+      }
+      return [
+        '<tr>',
+        '  <td class="c-cond">',
+        '    <div class="combo-cond">',
+        '      <span class="rank-badge' + rankCls + '">' + rankTx + '</span>',
+        '      <div class="combo-text">',
+        '        <div class="combo-label">' + esc(c.label) + '</div>',
+        '        <div class="combo-detail">' + esc(c.detail) + ' · ' + esc(c.groupLabel) + '</div>',
+        '        <div class="combo-sub">' + sub + '</div>',
+        '      </div>',
+        '    </div>',
+        '  </td>',
+        '  <td class="c-rate">' + comboRateCell(c.h3, c, base) + '</td>',
+        '  <td class="c-rate">' + comboRateCell(c.h5, c, base) + '</td>',
+        '</tr>'
+      ].join('');
+    }).join('');
+
+    $('#comboNote').innerHTML = '※ ' + esc(d.rules.combos) + ' 과거 기록일의 크래시 위험지수는 관측값을 거래일 단위로 되돌려 재계산한 근사치이고, 섹터 기상은 forecast_history 스냅샷이 있는 날짜(현재 ' + esc(d.apps.prophet.dataAsof || '—') + ')에만 붙습니다.';
+  }
+
+  /* ---------------- ③ recent ---------------- */
+  function recentFiltered() {
+    const rows = (state.data.recent || []).filter((r) => {
+      if (state.recentStatus !== 'all' && r.status !== state.recentStatus) return false;
+      if (state.recentApp !== 'all' && r.app !== state.recentApp) return false;
+      return true;
+    });
+    return rows;
+  }
+
+  function recentRowHtml(r) {
+    const stLabel = r.status === 'hit' ? '✅ 적중' : r.status === 'miss' ? '❌ 오차' : '⏳ 대기';
+    const appBadge = r.app === 'prophet'
+      ? '<span class="badge pr">🔮 예언자</span>'
+      : '<span class="badge dr">📡 파생 레이더</span>';
+    const mkt = r.market ? '<span class="row-mkt">' + flag(r.market) + ' ' + esc(r.marketLabel || '') + '</span>' : '';
+    const sym = '<b class="row-sym">' + esc(r.displayName || r.symbol || '—') + '</b>';
+    const isGraded = r.status === 'hit' || r.status === 'miss';
+    let mid;
+    if (isGraded) {
+      if (r.app === 'prophet') {
+        mid = '기준 ' + esc(r.asOf) + ' → ' + r.horizon + '거래일 후(' + esc(r.gradedDate || '—') + ') · 가격 ' + num(r.price, 2) + ' → <span class="' + (r.retPct >= 0 ? 'good' : 'neg') + '">' + signed(r.retPct, 2) + '%</span>';
+      } else {
+        mid = '기준 ' + esc(r.asOf) + ' → <b>' + r.horizon + '거래일 후</b>(' + esc(r.gradedDate || '—') + ') · 종가 <b>' + num(r.close, 2) + '</b> <span class="' + (r.retPct >= 0 ? 'good' : 'neg') + '">' + signed(r.retPct, 2) + '%</span> · 실제 <b>' + esc(r.resultLabel || '—') + '</b>';
+      }
+    } else {
+      mid = '기준 ' + esc(r.asOf) + ' → <b>' + r.horizon + '거래일 후</b> 채점 대기' + (r.app === 'derivatives' && r.spot != null ? ' · 기준가 ' + num(r.spot, 2) : '');
+    }
+
+    let probs = '';
+    if (r.app === 'prophet') {
+      probs = '<div class="row-probs"><span class="prob top">' + esc(r.topLabel || '—') + ' 예상</span>' +
+        '<span class="prob">기상 ' + num(r.weather, 1) + '</span>' +
+        (r.brier != null ? '<span class="prob">Brier ' + num(r.brier, 4) + '</span>' : '') + '</div>';
+    } else if (r.probs) {
+      const p = r.probs;
+      probs = '<div class="row-probs">' +
+        '<span class="prob bull' + (r.top === 'bull' ? ' top' : '') + '">상방 ' + p.bull + '%</span>' +
+        '<span class="prob box' + (r.top === 'box' ? ' top' : '') + '">박스 ' + p.box + '%</span>' +
+        '<span class="prob bear' + (r.top === 'bear' ? ' top' : '') + '">하방 ' + p.bear + '%</span>' +
+        (r.brier != null ? '<span class="prob">Brier ' + num(r.brier, 4) + '</span>' : '') +
+        '</div>';
+    }
+
+    let ctx = '';
+    if (r.app === 'derivatives' && r.context) {
+      const c = r.context;
+      const bits = [];
+      if (c.crash != null) bits.push('🛡️ ' + c.crash + (c.crashBand ? '(' + esc(c.crashBand) + ')' : ''));
+      if (c.sectorName) bits.push((c.sectorIcon || '') + ' ' + esc(c.sectorName) + (c.weather != null ? ' ' + num(c.weather, 0) : ''));
+      if (bits.length) ctx = '<div class="row-ctx">기록 당시 ' + bits.join(' · ') + '</div>';
+    } else if (r.app === 'prophet') {
+      ctx = '<div class="row-ctx">' + esc(r.note || '') + '</div>';
+    } else {
+      ctx = '';
+    }
+
+    return [
+      '<div class="row-card ' + esc(r.status) + '">',
+      '  <div class="row-top">',
+      appBadge, sym, mkt,
+      '    <span class="st ' + esc(r.status) + '">' + stLabel + '</span>',
+      '  </div>',
+      '  <div class="row-mid">' + mid + '</div>',
+      probs,
+      ctx,
+      '</div>'
+    ].join('');
+  }
+
+  function renderRecent() {
+    const d = state.data;
+    const all = d.recent || [];
+    const count = { all: all.length, hit: 0, miss: 0, pending: 0, derivatives: 0, prophet: 0 };
+    all.forEach((r) => {
+      if (count[r.status] != null) count[r.status] += 1;
+      if (count[r.app] != null) count[r.app] += 1;
+    });
+
+    const statuses = [['all', '전체'], ['hit', '✅ 적중'], ['miss', '❌ 오차'], ['pending', '⏳ 대기']];
+    $('#recentStatusChips').innerHTML = statuses.map(([k, label]) =>
+      '<button class="chip' + (state.recentStatus === k ? ' is-on' : '') + '" type="button" data-status="' + k + '">' + label + ' ' + count[k] + '</button>'
+    ).join('');
+    const apps = [['all', '전체 앱'], ['derivatives', '📡 파생 레이더'], ['prophet', '🔮 예언자']];
+    $('#recentAppChips').innerHTML = apps.map(([k, label]) =>
+      '<button class="chip' + (state.recentApp === k ? ' is-on' : '') + '" type="button" data-app="' + k + '">' + label + ' ' + count[k] + '</button>'
+    ).join('');
+
+    const rows = recentFiltered();
+    const shown = rows.slice(0, state.recentLimit);
+    $('#recentCount').textContent = rows.length + '건 중 ' + shown.length + '건 표시';
+    $('#recentList').innerHTML = shown.length ? shown.map(recentRowHtml).join('') : '<div class="empty">조건에 맞는 채점 내역이 없습니다.</div>';
+    const more = $('#recentMore');
+    if (rows.length > state.recentLimit) {
+      more.style.display = '';
+      more.disabled = false;
+      more.textContent = '더 보기 (' + shown.length + '/' + rows.length + ')';
+    } else {
+      more.style.display = 'none';
+    }
+  }
+
+  /* ---------------- ④ symbols ---------------- */
+  function renderSymbols() {
+    const d = state.data;
+    const base = d.baseline.pooledPct;
+    let list = (d.symbols || []).slice();
+    if (state.symbolSort === 'graded') {
+      list.sort((a, b) => (b.graded - a.graded) || ((b.pooled.pct == null ? -1 : b.pooled.pct) - (a.pooled.pct == null ? -1 : a.pooled.pct)) || (b.nRecords - a.nRecords));
+    } else {
+      list.sort((a, b) => (b.pooled.pct == null ? -1 : b.pooled.pct) - (a.pooled.pct == null ? -1 : a.pooled.pct) || (b.graded - a.graded) || (b.nRecords - a.nRecords));
+    }
+    const cell = (st) => {
+      if (!st || !st.n) return '<span class="tiny-empty">대기</span>';
+      const cls = st.n < 3 ? 'muted' : rateCls(st.pct, base);
+      return '<div class="rate-main ' + cls + '">' + pct(st.pct) + '</div><div class="rate-sub">' + st.hits + '/' + st.n + '</div>';
+    };
+    $('#symBody').innerHTML = list.map((s) => {
+      const codeBits = [];
+      if (s.symbol !== s.displayName) codeBits.push(s.symbol);
+      codeBits.push(shortDate(s.lastAsOf) + ' 기준');
+      return [
+        '<tr>',
+        '  <td><div class="sym-cell"><span class="sym-flag">' + flag(s.market) + '</span><div class="sym-tx">',
+        '    <div class="sym-name">' + esc(s.displayName || s.symbol) + '</div>',
+        '    <div class="sym-code">' + esc(codeBits.join(' · ')) + '</div>',
+        '  </div></div></td>',
+        '  <td class="c-rate">' + cell(s.h3) + '</td>',
+        '  <td class="c-rate">' + cell(s.h5) + '</td>',
+        '  <td class="c-num"><span class="sym-n">' + s.graded + '건</span></td>',
+        '</tr>'
+      ].join('');
+    }).join('');
+    $$('#symbolSort .chip').forEach((ch) => ch.classList.toggle('is-on', ch.dataset.sort === state.symbolSort));
+  }
+
+  /* ---------------- ⑤ context ---------------- */
+  function renderContext() {
+    const d = state.data;
+    const cr = d.apps.crash;
+    const pr = d.apps.prophet;
+    const qu = d.apps.quant;
+    const rd = d.apps.radar;
+    const mn = d.apps.mnav;
+    const dr = d.apps.derivatives;
+    const base = d.baseline.pooledPct;
+    const liveCrash = state.live && state.live.crashRisk != null ? state.live.crashRisk : null;
+    const crashScore = liveCrash != null ? liveCrash : cr.score;
+    const hist = (cr.history || []).slice(0, 7).reverse();
+
+    const crashCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">🛡️ 크래시 레이더</div><span class="ctx-date">' + esc(cr.updatedAtKst || '—') + '</span></div>',
+      '  <div class="ctx-big"><span class="ctx-score ' + crashCls(crashScore) + '">' + (crashScore == null ? '—' : crashScore) + '<small>/100</small></span>',
+      '    <span class="ctx-band ' + crashCls(crashScore) + '">' + esc(cr.bandLabel || '—') + ' · ' + esc(cr.statusText || '—') + '</span>',
+      dcLine(cr.change), '</div>',
+      '  <div class="gauge"><div class="gauge-track"><div class="gauge-seg g-seg-0"></div><div class="gauge-seg g-seg-1"></div><div class="gauge-seg g-seg-2"></div><div class="gauge-seg g-seg-3"></div><div class="gauge-seg g-seg-4"></div></div>',
+      '    <div class="gauge-mark" style="left:calc(' + Math.max(0, Math.min(100, crashScore || 0)) + '% - 1px)"></div>',
+      '    <div class="gauge-scale"><span>0</span><span>20</span><span>40</span><span>60</span><span>80</span><span>100</span></div></div>',
+      '  <div class="ctx-meaning">' + esc(cr.bandMeaning || '') + ' · 기준일 ' + esc(cr.latestObservation || '—') + (liveCrash != null ? ' · <b class="accent">라이브 확인 ' + liveCrash + '</b>' : '') + '</div>',
+      '  <div class="groups">',
+      ['credit', 'market', 'financial', 'recession'].map((k) => {
+        const g = (cr.groups || {})[k] || {};
+        const v = g.score == null ? 0 : g.score;
+        return '<div class="grp"><div class="grp-top"><span>' + esc(g.label || k) + '</span><span class="grp-num">' + (g.score == null ? '—' : g.score) + '</span></div>' +
+          '<div class="bar-track" style="margin-top:4px"><div class="bar-fill' + (v >= 50 ? ' neg' : '') + '" style="width:' + Math.min(100, v) + '%"></div></div></div>';
+      }).join(''),
+      '  </div>',
+      '  <div class="metric-grid">',
+      '    <div class="metric"><div class="metric-l">VIX</div><div class="metric-v">' + num(cr.vix, 2) + '</div></div>',
+      '    <div class="metric"><div class="metric-l">VVIX</div><div class="metric-v">' + num(cr.vvix, 1) + '</div></div>',
+      '    <div class="metric"><div class="metric-l">HY OAS</div><div class="metric-v">' + num(cr.hyOas, 2) + '%</div></div>',
+      '    <div class="metric"><div class="metric-l">10Y−2Y</div><div class="metric-v">' + num(cr.yieldSpread10y2y, 2) + '</div></div>',
+      '    <div class="metric"><div class="metric-l">10Y−3M</div><div class="metric-v">' + num(cr.yieldSpread10y3m, 2) + '</div></div>',
+      '    <div class="metric"><div class="metric-l">S&amp;P 200일 이격</div><div class="metric-v">' + signed(cr.sp500_200maGap, 1) + '%</div></div>',
+      '  </div>',
+      hist.length ? '  <div class="hist-bars">' + hist.map((h) =>
+        '<div class="hist-col"><span class="hist-val">' + h.score + '</span><div class="hist-bar' + (h.score < 35 ? ' low' : '') + '" style="height:' + Math.max(4, Math.min(46, Math.round(h.score * 0.46))) + 'px"></div><span class="hist-date">' + esc(shortDate(h.date)) + '</span></div>'
+      ).join('') + '</div>' : '',
+      '  <div class="src-note">' + esc(cr.formulaNote || '') + '</div>',
+      '</div>'
+    ].join('');
+
+    function dcLine(change) {
+      if (!change) return '';
+      return '<span class="tag ' + (change.delta <= 0 ? 'pos' : 'neg') + '">' + (change.delta <= 0 ? '▼' : '▲') + ' ' + Math.abs(change.delta) + ' <span class="dim">(' + change.days + '거래일 전 ' + change.from + ')</span></span>';
+    }
+
+    const sectors = pr.sectors || [];
+    const prophetCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">🔮 예언자 15섹터</div><span class="ctx-date">' + esc(pr.updatedAtKst || '—') + '</span></div>',
+      '  <div class="app-facts" style="margin-bottom:8px">',
+      '    <span class="fact">누적 예상 ' + pr.forecastCount + '건</span><span class="fact">채점 ' + pr.graded + '건</span>',
+      '    <span class="fact">▲ 상향 ' + ((pr.directionCounts || {})['상향'] || 0) + '</span><span class="fact">▬ 보합 ' + ((pr.directionCounts || {})['보합'] || 0) + '</span><span class="fact">▼ 하향 ' + ((pr.directionCounts || {})['하향'] || 0) + '</span>',
+      '  </div>',
+      '  <div class="sector-grid">',
+      sectors.map((s) => {
+        const w = s.weather;
+        const cls = w == null ? '' : w >= 61 ? 'good' : w <= 40 ? 'neg' : 'muted';
+        return '<div class="sector-chip" title="' + esc((s.label || '') + ' · 기대 3개월 ' + signed(s.expected3mPct, 2) + '%') + '">' +
+          '<div class="sector-top"><span class="sector-ic">' + esc(s.icon || '') + '</span><span class="sector-nm">' + esc(s.name || s.id) + '</span></div>' +
+          '<div class="sector-bot"><span class="sector-temp ' + cls + '">' + num(w, 0) + '</span>' + dirHtml(s.direction) + '</div></div>';
+      }).join(''),
+      '  </div>',
+      '  <div class="src-note">' + esc(pr.gradingRule || '') + (pr.note ? ' ' + esc(pr.note) : '') + '</div>',
+      '</div>'
+    ].join('');
+
+    const leaders = qu.leaders || {};
+    const leaderLabels = { quality: '퀄리티', momentum: '모멘텀', earnings: '어닝' };
+    const quantCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">📊 퀀트투자</div><span class="ctx-date">' + esc(qu.generatedAtKst || '—') + ' · 기준 ' + esc(qu.asOf || '—') + '</span></div>',
+      '  <div>',
+      Object.keys(leaderLabels).map((k) => {
+        const l = leaders[k];
+        if (!l) return '';
+        return '<div class="leader-row"><div class="leader-l"><span class="leader-tag">' + leaderLabels[k] + '</span><span class="leader-name">' + esc(l.ticker) + ' <span class="dim small">' + esc(l.sector || '') + '</span></span></div><span class="leader-score">' + num(l.score, 1) + '</span></div>';
+      }).join(''),
+      '  </div>',
+      '  <div class="app-facts"><span class="fact">유니버스 ' + comma(qu.universe) + '종목</span><span class="fact">분석 ' + comma(qu.count) + '종목</span><span class="fact">선행 TOP 1위</span></div>',
+      '  <div class="src-note">' + esc(qu.note || '') + '</div>',
+      '</div>'
+    ].join('');
+
+    const lines = rd.lines || {};
+    const radarCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">📈 종목 레이더</div><span class="ctx-date">' + esc(rd.generatedAtKst || '—') + '</span></div>',
+      '  <div>',
+      ['d150', 'd300', 'w150', 'w300'].map((k) => {
+        const l = lines[k];
+        if (!l) return '';
+        const p = l.abovePct == null ? 0 : l.abovePct;
+        return '<div class="line-row"><span class="line-lbl">' + esc(l.label) + '</span><div class="line-bar"><div class="bar-track"><div class="bar-fill' + (p < 40 ? ' neg' : '') + '" style="width:' + Math.min(100, p) + '%"></div></div></div>' +
+          '<span class="line-pct ' + (p >= 50 ? 'good' : 'muted') + '">' + l.above + '/' + l.n + ' (' + pct(l.abovePct) + ')</span></div>';
+      }).join(''),
+      '  </div>',
+      '  <div class="app-facts"><span class="fact">보유 ' + rd.count + '종목</span><span class="fact">지지 테스트 ' + rd.nearSupportTotal + '건</span><span class="fact">평균 RSI ' + num(rd.avgRsi, 1) + '</span></div>',
+      '  <div class="src-note">150·300일선 · 150·300주선 위에 있는 비율 · 지지 테스트 = 선 위 0~3% 이내</div>',
+      '</div>'
+    ].join('');
+
+    const kw = mn.keyWeekly || {};
+    const mnavCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">🪙 MNAV · 비트코인</div><span class="ctx-date">' + esc(mn.updatedAtKst || '—') + '</span></div>',
+      '  <div class="kv">',
+      '    <div class="kv-cell"><div class="kv-l">BTC 현재가</div><div class="kv-v">$' + comma(Math.round(mn.btcPrice || 0)) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">MVRV Z <span class="dim">(' + esc(mn.mvrvDate || '—') + ')</span></div><div class="kv-v ' + (Number(mn.mvrvZ) < 0 ? 'good' : '') + '">' + signed(mn.mvrvZ, 3) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">MSTR mNAV <span class="dim">(' + esc(mn.mstrMnavDate || '—') + ')</span></div><div class="kv-v">' + num(mn.mstrMnav, 2) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">BTC 보유</div><div class="kv-v">' + comma(mn.btcHoldings) + '</div></div>',
+      kw['150'] ? '    <div class="kv-cell"><div class="kv-l">150주선</div><div class="kv-v ' + (kw['150'].above ? 'good' : 'neg') + '">' + signed(kw['150'].distPct, 1) + '%</div></div>' : '',
+      kw['480'] ? '    <div class="kv-cell"><div class="kv-l">480주선</div><div class="kv-v ' + (kw['480'].above ? 'good' : 'neg') + '">' + signed(kw['480'].distPct, 1) + '%</div></div>' : '',
+      '  </div>',
+      '  <div class="src-note">' + esc(mn.note || '') + '</div>',
+      '</div>'
+    ].join('');
+
+    const ls = dr.latestSnapshot || {};
+    const derivSnapCard = [
+      '<div class="ctx-card">',
+      '  <div class="ctx-head"><div class="ctx-title">📡 파생 레이더 최신 스냅샷</div><span class="ctx-date">기준 ' + esc(ls.asOf || '—') + '</span></div>',
+      '  <div class="kv">',
+      '    <div class="kv-cell"><div class="kv-l">기록 종목</div><div class="kv-v">' + (ls.count != null ? ls.count : '—') + '종목</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">예측 혼조 근접</div><div class="kv-v">' + (ls.nearNeutral != null ? ls.nearNeutral : '—') + ' / ' + (ls.count != null ? ls.count : '—') + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">GEX 양수 / 음수</div><div class="kv-v"><span class="good">' + (ls.gexPositive != null ? ls.gexPositive : '—') + '</span> / <span class="neg">' + (ls.gexNegative != null ? ls.gexNegative : '—') + '</span></div></div>',
+      '    <div class="kv-cell"><div class="kv-l">풋 벽 지지</div><div class="kv-v">' + (ls.putWallSupport != null ? ls.putWallSupport : '—') + ' / ' + (ls.withWalls != null ? ls.withWalls : '—') + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">평균 PCR</div><div class="kv-v">' + num(ls.avgPcr, 2) + '</div></div>',
+      '    <div class="kv-cell"><div class="kv-l">당시 VIX · 크래시</div><div class="kv-v">' + num(ls.vix, 1) + ' · ' + num(ls.avgCrash, 0) + '</div></div>',
+      '  </div>',
+      '  <div class="src-note">기준일 ' + esc(ls.asOf || '—') + ' 예측들은 3거래일 뒤부터 순차 채점됩니다. 풋 벽 지지 = 현재가가 풋 벽 위 0~5% 안.</div>',
+      '</div>'
+    ].join('');
+
+    $('#ctxGrid').innerHTML = crashCard + prophetCard + quantCard + radarCard + mnavCard + derivSnapCard;
+  }
+
+  /* ---------------- footer: rules & sources ---------------- */
+  function renderRules() {
+    const d = state.data;
+    const r = d.rules || {};
+    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV' };
+    $('#rulesBox').innerHTML = Object.keys(labels).filter((k) => r[k]).map((k) =>
+      '<div class="rule-item"><b>' + labels[k] + '</b> — ' + esc(r[k]) + '</div>'
+    ).join('');
+
+    const srcLabels = { derivatives: '파생 레이더 predictions', prophet_history: '예언자 forecast_history', prophet_sectors: '예언자 sectors', crash: 'market-crash-alert data', quant: '퀀트투자 quant_data', radar: '종목 레이더 radar', mnav: 'MNAV data' };
+    $('#srcList').innerHTML = (d.sources || []).map((s) => {
+      const cls = s.live ? 'ok' : s.ok ? 'warn' : 'neg';
+      const stateTxt = s.live ? '라이브' : s.ok ? '로컬 대체' : '실패';
+      return '<li><span class="pill ' + (s.ok ? 'ok' : 'warn') + '" style="padding:1px 6px;font-size:10px"><i class="dot ' + (s.live ? '' : 'warn') + '"></i>' + stateTxt + '</span>' +
+        '<span>' + esc(srcLabels[s.key] || s.key) + '</span><code>' + esc(s.url) + '</code></li>';
+    }).join('');
+  }
+
+  /* ---------------- render all ---------------- */
+  function renderAll() {
+    if (!state.data) return;
+    renderMeta();
+    renderDash();
+    renderCombos();
+    renderRecent();
+    renderSymbols();
+    renderContext();
+    renderRules();
+  }
+
+  /* ---------------- events ---------------- */
+  function bindEvents() {
+    // nav tabs
+    const tabs = $$('#navTabs .tab');
+    function setActiveTab(id) { tabs.forEach((t) => t.classList.toggle('is-active', t.dataset.target === id)); }
+    tabs.forEach((t) => t.addEventListener('click', () => {
+      const id = t.dataset.target;
+      setActiveTab(id);
+      lsSet(LS.section, id);
+      const sec = document.getElementById(id);
+      if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }));
+    let raf = null;
+    window.addEventListener('scroll', () => {
+      if (raf) return;
+      raf = requestAnimationFrame(() => {
+        raf = null;
+        const secs = $$('.sec');
+        const y = window.scrollY + 150;
+        let cur = secs.length ? secs[0].id : '';
+        secs.forEach((s) => { if (s.offsetTop <= y) cur = s.id; });
+        if (cur) setActiveTab(cur);
+      });
+    }, { passive: true });
+
+    // combo chips
+    $('#comboChips').addEventListener('click', (e) => {
+      const b = e.target.closest('.chip');
+      if (!b) return;
+      state.comboFilter = b.dataset.group || 'all';
+      lsSet(LS.combo, state.comboFilter);
+      renderCombos();
+    });
+
+    // recent chips
+    $('#recentStatusChips').addEventListener('click', (e) => {
+      const b = e.target.closest('.chip');
+      if (!b) return;
+      state.recentStatus = b.dataset.status || 'all';
+      state.recentLimit = RECENT_PAGE;
+      lsSet(LS.status, state.recentStatus);
+      renderRecent();
+    });
+    $('#recentAppChips').addEventListener('click', (e) => {
+      const b = e.target.closest('.chip');
+      if (!b) return;
+      state.recentApp = b.dataset.app || 'all';
+      state.recentLimit = RECENT_PAGE;
+      lsSet(LS.app, state.recentApp);
+      renderRecent();
+    });
+    $('#recentMore').addEventListener('click', () => {
+      state.recentLimit += RECENT_PAGE;
+      renderRecent();
+    });
+
+    // symbol sort
+    $('#symbolSort').addEventListener('click', (e) => {
+      const b = e.target.closest('.chip');
+      if (!b) return;
+      state.symbolSort = b.dataset.sort || 'rate';
+      lsSet(LS.sort, state.symbolSort);
+      renderSymbols();
+    });
+
+    // refresh
+    $('#refreshBtn').addEventListener('click', async () => {
+      if (state.loading) return;
+      const btn = $('#refreshBtn');
+      btn.classList.add('busy');
+      try {
+        await loadData();
+        toast('최신 요약으로 갱신했습니다 · ' + state.data.generatedAtKst);
+        fetchLive();
+      } catch (e) {
+        toast('불러오지 못했습니다. 잠시 뒤 다시 시도해 주세요.');
+      } finally {
+        btn.classList.remove('busy');
+      }
+    });
+
+    // theme
+    $('#themeBtn').addEventListener('click', () => {
+      const cur = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+      const next = cur === 'light' ? 'dark' : 'light';
+      setTheme(next);
+      lsSet(LS.theme, next);
+      toast(next === 'light' ? '라이트 모드' : '다크 모드');
+    });
+  }
+
+  function setTheme(t) {
+    document.documentElement.setAttribute('data-theme', t === 'light' ? 'light' : 'dark');
+    const btn = $('#themeBtn');
+    if (btn) btn.textContent = t === 'light' ? '☀️' : '🌙';
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', t === 'light' ? '#f4f6fb' : '#070b12');
+  }
+
+  function initTheme() {
+    const saved = lsGet(LS.theme);
+    if (saved === 'light' || saved === 'dark') { setTheme(saved); return; }
+    const prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+    setTheme(prefersLight ? 'light' : 'dark');
+  }
+
+  function initFilters() {
+    const c = lsGet(LS.combo); if (c && ['all', 'expiry', 'macro', 'option', 'prob'].indexOf(c) >= 0) state.comboFilter = c;
+    const s = lsGet(LS.status); if (s && ['all', 'hit', 'miss', 'pending'].indexOf(s) >= 0) state.recentStatus = s;
+    const a = lsGet(LS.app); if (a && ['all', 'derivatives', 'prophet'].indexOf(a) >= 0) state.recentApp = a;
+    const so = lsGet(LS.sort); if (so === 'graded' || so === 'rate') state.symbolSort = so;
+  }
+
+  /* ---------------- data ---------------- */
+  async function loadData() {
+    state.loading = true;
+    try {
+      const res = await fetch(DATA_URL + '?t=' + Date.now(), { cache: 'no-store' });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      state.data = data;
+      renderAll();
+    } catch (e) {
+      const meta = $('#metaRow');
+      if (meta) meta.innerHTML = '<span class="pill warn"><i class="dot warn"></i>요약 데이터를 불러오지 못했습니다</span>';
+      throw e;
+    } finally {
+      state.loading = false;
+    }
+  }
+
+  function kstTimeLabel(d) {
+    try {
+      return new Intl.DateTimeFormat('ko-KR', { timeZone: 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hour12: false }).format(d) + ' KST';
+    } catch (e) { return ''; }
+  }
+
+  async function fetchLive() {
+    if (!window.fetch) return;
+    try {
+      const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = ctl ? setTimeout(() => ctl.abort(), 6000) : null;
+      const res = await fetch(LIVE_URL + '?t=' + Date.now(), ctl ? { signal: ctl.signal, cache: 'no-store' } : { cache: 'no-store' });
+      if (timer) clearTimeout(timer);
+      if (!res.ok) return;
+      const arr = await res.json();
+      const last = Array.isArray(arr) && arr.length ? arr[arr.length - 1] : null;
+      if (!last || last.crash_risk == null) return;
+      const prev = state.live ? state.live.crashRisk : null;
+      state.live = { crashRisk: last.crash_risk, recordedAt: last.recorded_at, atLabel: kstTimeLabel(new Date()) };
+      if (state.data) {
+        renderMeta();
+        if (prev !== state.live.crashRisk) { renderDash(); renderContext(); }
+      }
+    } catch (e) {
+      /* 라이브 보충 실패는 조용히 무시 — 정적 요약은 그대로 표시 */
+    }
+  }
+
+  function restoreSection() {
+    const sec = lsGet(LS.section);
+    if (!sec) return;
+    const el = document.getElementById(sec);
+    if (!el) return;
+    setTimeout(() => {
+      if (window.scrollY === 0) el.scrollIntoView({ block: 'start' });
+      $$('#navTabs .tab').forEach((t) => t.classList.toggle('is-active', t.dataset.target === sec));
+    }, 60);
+  }
+
+  function init() {
+    initTheme();
+    initFilters();
+    bindEvents();
+    loadData()
+      .then(() => { restoreSection(); fetchLive(); })
+      .catch(() => { toast('요약 데이터를 불러오지 못했습니다'); });
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').catch(() => { /* 설치 조건용 SW — 실패해도 앱 동작에는 영향 없음 */ });
+      });
+    }
+  }
+
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+})();

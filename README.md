@@ -1,0 +1,79 @@
+# 🏆 승률표 (win-rate)
+
+6개 주식·시장 앱의 **예측 기록과 실제 결과**를 한눈에 모아 보여 주는 통합 채점 PWA입니다.
+"크래시 35 미만 + 섹터 맑음 + 풋 벽 지지 = 승률 몇 %?"처럼 **신호 조합별 성적**을 자동으로 뽑아 헛신호를 솎아냅니다.
+
+- **라이브**: https://win-rate.pages.dev
+- **구성**: 정적 PWA(`public/` — Cloudflare Pages) + 표준 라이브러리만 쓰는 Python 채점 스크립트(`scripts/score.py`) + 매일 15:30 KST 자동 갱신(GitHub Actions 무료, `.github/workflows/daily-score.yml`)
+- **원칙**: 다른 6개 앱의 코드·데이터는 수정하지 않고, 이미 공개 배포된 JSON만 읽어옵니다.
+
+## 화면 구성
+
+1. **① 종합 승률 대시보드** — 파생 레이더(3·5거래일 적중률·Brier) / 예언자(섹터 예상 누적 건수·방향 적중률) / 크래시 레이더(위험지수·경보 상태·게이지) 비교 카드 + 기준선·베스트 조합 요약
+2. **② 신호 조합 랭킹** — 만기·시장 / 거시·섹터 / 옵션·수급 / 확률 조건 20종의 3·5거래일 적중률 표.
+   - 기준선(전체 종합) 대비 ▲/▼(%p) 표시, **채점 10건 이상만 랭킹 자격**
+   - 그 미만은 `표본 축적 중(N건)`으로 솔직하게 표기
+   - 예: `만기 3일 이상`, `크래시 35 미만 + 섹터 맑음 + 풋 벽 지지`, `풋 벽 지지 + 만기 3일 이상`, `초단기 만기`, `VIX 20 미만` …
+3. **③ 최근 채점 내역** — 결과 필터(`전체 / 적중 / 오차 / 대기`) × 앱 필터(`전체 / 파생 레이더 / 예언자`), 기록 당시 크래시·섹터 컨텍스트 표시, 12건씩 더 보기
+4. **④ 종목별 성적표** — 파생 레이더 27개 종목의 3·5거래일 적중률·채점 수 (적중률순 / 채점많은순)
+5. **⑤ 현재 컨텍스트** — 크래시 위험지수 게이지·그룹 점수·7거래일 추이, 예언자 15섹터 기상판, 퀀트 선행 TOP, 종목 레이더 이평선 위치, MNAV(BTC·MVRV Z·mSTR mNAV), 파생 레이더 최신 스냅샷
+
+- 모바일 375px 우선, 상단 탭·필터는 `flex-wrap` 줄바꿈(가로 스크롤·넘침 0)
+- 다크 기본 + 라이트 테마(시스템 자동 + 헤더 🌙/☀️ 토글, `localStorage` 기억)
+- 마지막에 본 섹션·필터 선택도 `localStorage`에 기억
+- 안드로이드 홈 화면용 전용 아이콘: 홈 화면 둥근 마스킹에서 잘리지 않도록 트로피 로고가 캔버스 중앙 **약 58% 원형 안전권**(바깥 여백 넉넉) 안에 들어오게 제작
+
+## 데이터 소스 (모두 공개·CORS 허용 JSON)
+
+| 앱 | URL | 이 앱에서 쓰는 것 |
+|---|---|---|
+| 📡 파생 레이더 | `https://derivatives-radar.pages.dev/data/predictions.json` | 3·5거래일 예측 확률·경계·채점(`scores.h`), `scoreboard`, `macroContext` |
+| 🔮 예언자 | `https://prophet-383.pages.dev/data/forecast_history.json` · `.../data/sectors.json` | 일일 섹터 예상 스냅샷(가격·기상·방향·기대수익률), 현재 15섹터 기상·`crash_radar`, `cross`(MNAV·종목 레이더 요약) |
+| 🛡️ 크래시 레이더 | `https://tommyoon007.github.io/market-crash-alert/data.json` | 위험지수 원천 관측치 → `scripts/crash_radar.py`(app.js 공식 포트)로 0~100 재계산 |
+| 📊 퀀트투자 | `https://tommyoon007.github.io/quant-investing/data/quant_data.json` | 현재 선행 TOP(퀄리티·모멘텀·어닝)·유니버스 크기(일별 예측 이력이 없어 채점 제외, 컨텍스트로만 표시) |
+| 📈 종목 레이더 | `https://tommyoon007.github.io/stock-radar/data/radar.json` | 보유 29종목 150·300일선/주선 위 비율·지지 테스트·평균 RSI |
+| 🪙 MNAV | `https://tommyoon007.github.io/mnav/data.json` (+ 예언자 `cross.mnav`) | BTC·MSTR 보유량, MVRV Z, mSTR mNAV, 주봉선 위치 |
+
+## 채점 규칙
+
+- **파생 레이더**: 예측일 종가 대비 3·5거래일 뒤 종가가 화면의 상·하단 경계를 벗어나면 `상방`/`하방`, 안이면 `박스`. 예측 화면의 **최대 확률 시나리오**와 실제 결과가 같으면 적중. Brier = `(p_bull−y_bull)² + (p_box−y_box)² + (p_bear−y_bear)²` (낮을수록 좋음, 3분류 균등 추측 기준 **0.6667**).
+- **예언자**: `forecast_history.json`의 일일 섹터 스냅샷을 **3거래일 뒤 스냅샷**과 비교. `상향`은 +1% 이상, `하향`은 −1% 이하, `보합`은 ±1% 안이면 적중. 누적 예상 건수 = 스냅샷 일수 × 15섹터. (현재 스냅샷이 1일분뿐이라 채점 0건 → `표본 축적 중(15건)` 정직 표기)
+- **신호 조합**: 파생 레이더 예측 레코드에 기록일 기준 크래시 위험지수·예언자 섹터 기상·옵션 벽·VIX·PCR·확률 특징을 붙여 조건별 부분집합의 **3·5거래일 합산(종합) 적중률**을 비교. 채점 표본 **10건 이상**만 랭킹, 미만은 `표본 축적 중(N건)`.
+  - 기록일 과거 위험지수는 `data.json` 관측값을 거래일 단위로 되돌려 같은 공식으로 재계산한 **근사치**입니다(최신일은 예언자 `crash_radar.score`와 일치 확인).
+  - 섹터 기상은 `forecast_history` 스냅샷이 있는 날짜(현재 12-18)에만 붙어, 해당 조합은 대개 표본 축적 중으로 표시됩니다.
+- **크래시 레이더**: 현재 위험지수·10단계 밴드·4그룹 점수·7거래일 추이(근사 재계산).
+- **퀀트투자·종목 레이더·MNAV**: 예측 이력이 없어 채점하지 않고 현재 컨텍스트 카드로만 표시.
+
+## 로컬 실행
+
+```bash
+python3 scripts/score.py            # data/winrate.json · public/data/winrate.json 생성 (네트워크 필요)
+python3 scripts/score.py --dry      # 파일 쓰지 않고 요약만 출력
+python3 -m http.server 8765 -d public   # http://localhost:8765 에서 확인
+```
+
+네트워크 실패 시 같은 부모 폴더의 형제 레포(`../derivatives-radar`, `../prophet`, …)에 있는 사본으로 폴백합니다.
+
+## 배포 (Cloudflare Pages · direct upload)
+
+```bash
+CLOUDFLARE_API_TOKEN=... python3 scripts/deploy_pages.py "deploy: 🏆 승률표"
+# 프로젝트 이름 기본값: win-rate (CF_PROJECT 로 변경 가능) → https://win-rate.pages.dev
+```
+
+GitHub 저장소를 만든 뒤:
+1. `.github/workflows/daily-score.yml` 이 매일 15:30 KST 채점·커밋·배포합니다.
+2. 저장소 Settings → Secrets 에 `CLOUDFLARE_API_TOKEN`(Pages Edit 권한)을 넣으면 자동 배포까지 돕니다. (없으면 커밋만 하고 배포 단계는 건너뜀)
+
+## 파일 구조
+
+```
+.github/workflows/daily-score.yml   매일 15:30 KST 자동 채점·배포
+scripts/score.py                    통합 채점 → data/winrate.json · public/data/winrate.json
+scripts/crash_radar.py              market-crash-alert 위험지수 공식 Python 포트 (예언자에서 이식)
+scripts/deploy_pages.py             Cloudflare Pages direct-upload
+public/index.html · styles.css · app.js   PWA 화면 (외부 라이브러리 0)
+public/manifest.json · sw.js        PWA 설치·오프라인 껍데기
+public/icon-192.png · icon-512.png · apple-touch-icon.png   전용 트로피 아이콘 (안드로이드 둥근 마스킹 안전권 준수)
+data/winrate.json                   채점 원본 데이터(사본)
+```

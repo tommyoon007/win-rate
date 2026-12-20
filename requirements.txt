@@ -1,0 +1,3 @@
+# score.py 는 표준 라이브러리만 사용 — 외부 패키지 불필요
+# deploy_pages.py (Cloudflare Pages direct upload)만 blake3 사용
+blake3>=0.4
