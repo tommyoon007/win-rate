@@ -39,6 +39,7 @@ HORIZONS = (3, 5)
 MIN_SAMPLE = 10          # 조합 랭킹 자격: 3·5거래일 합산 채점 표본 10건 이상
 NEUTRAL_BAND_PCT = 1.0   # 예언자 '보합' 방향 적중 허용 밴드(3거래일 ±1%)
 PROPHET_HORIZON = 3
+REBASE_SUSPECT_PCT = 20.0  # 예언자 대표 ETF 교체 의심 임계값 — symbol 이 없는 구버전 스냅샷에서만 적용
 PUT_WALL_SUPPORT_PCT = 5.0  # 풋 벽 지지: 현재가가 풋 벽 위 0~5%
 CALL_WALL_ROOM_PCT = 3.0    # 콜 벽 여유: 현재가에서 콜 벽까지 3% 이상
 TRIPLE_TOL_PCT = 1.5        # 3중 합류: VPOC·옵션벽 가격대 ±1.5% 안에 150·300일선이 함께 있는지
@@ -81,6 +82,14 @@ SOURCES = {
         "fallbacks": [SIBLINGS / "prophet" / "public" / "data" / "miniapp_signals.json",
                       SIBLINGS / "prophet" / "data" / "miniapp_signals.json"],
     },
+}
+
+# 예언자 charts.json — 섹터별 대표 ETF 종가 시계열(현재 primary 기준). 대표 ETF 가 교체된 섹터의
+# 과거 기준가를 새 ETF 시계열로 다시 잡는 리베이스 전용이라 sources 목록에는 넣지 않는다.
+PROPHET_CHARTS_SRC = {
+    "url": "https://prophet-383.pages.dev/data/charts.json",
+    "fallbacks": [SIBLINGS / "prophet" / "public" / "data" / "charts.json",
+                  SIBLINGS / "prophet" / "data" / "charts.json"],
 }
 
 APP_URLS = {
@@ -195,6 +204,41 @@ def fetch_json(key: str):
     return None, meta
 
 
+def fetch_prophet_charts():
+    """예언자 charts.json(섹터별 종가 시계열) — 라이브 우선, 실패 시 로컬 대체. 없으면 None."""
+    url = PROPHET_CHARTS_SRC["url"]
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "application/json",
+                                                   "Accept-Encoding": "identity", "Cache-Control": "no-cache"})
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        pass
+    for fb in PROPHET_CHARTS_SRC.get("fallbacks") or []:
+        try:
+            if Path(fb).exists():
+                return json.loads(Path(fb).read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def _chart_close(charts: dict, sid: str, date: str):
+    """charts.json 섹터 차트에서 특정 날짜의 종가를 꺼낸다(없으면 None)."""
+    ch = (charts or {}).get(sid)
+    if not isinstance(ch, dict):
+        return None
+    dates, closes = ch.get("dates") or [], ch.get("close") or []
+    try:
+        idx = dates.index(date)
+    except ValueError:
+        return None
+    if idx >= len(closes):
+        return None
+    v = closes[idx]
+    return v if isinstance(v, (int, float)) and v > 0 else None
+
+
 def stat_block(rows, h):
     """DR 예측 레코드 목록에서 해당 horizon 채점 통계."""
     scored = [(p.get("scores") or {}).get(str(h)) for p in rows]
@@ -301,7 +345,7 @@ def build_crash_section(crash_doc, sectors_doc):
 # ---------------------------------------------------------------------------
 # 예언자 섹터·예상 기록 채점
 # ---------------------------------------------------------------------------
-def build_prophet_section(sectors_doc, history_doc):
+def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
     meta = (sectors_doc or {}).get("meta") or {}
     sectors = []
     for s in (sectors_doc or {}).get("sectors") or []:
@@ -318,6 +362,12 @@ def build_prophet_section(sectors_doc, history_doc):
             "rsi14": r(present.get("rsi14"), 1),
         })
     sec_meta = {s["id"]: s for s in sectors}
+    # 섹터별 현재 대표 심볼(primary) — charts.json 차트가 어느 심볼의 시계열인지 판별하는 기준
+    sec_primary = {s.get("id"): s.get("primary") for s in ((sectors_doc or {}).get("sectors") or [])
+                   if isinstance(s, dict) and s.get("id")}
+    charts = (charts_doc or {}).get("charts") if isinstance(charts_doc, dict) else {}
+    if not isinstance(charts, dict):
+        charts = {}
 
     records = history_doc if isinstance(history_doc, list) else []
     records = sorted([x for x in records if isinstance(x, dict)], key=lambda x: str(x.get("recorded_at") or ""))
@@ -380,14 +430,50 @@ def build_prophet_section(sectors_doc, history_doc):
                 p0, p1 = cell.get("price"), lc.get("price")
                 if p0 and p1:
                     ret = (p1 / p0 - 1.0) * 100.0
-                    if d == "상향":
-                        hit = ret >= NEUTRAL_BAND_PCT
-                    elif d == "하향":
-                        hit = ret <= -NEUTRAL_BAND_PCT
+                    sym0, sym1 = cell.get("symbol"), lc.get("symbol")
+                    # 대표 ETF 교체 감지: 두 스냅샷의 symbol 이 다르거나, symbol 이 없는 구버전
+                    # 스냅샷인데 수익률이 비정상(|ret| > 20%)이면 교체로 본다.
+                    conflict = bool(sym0 and sym1 and sym0 != sym1)
+                    if not conflict and not (sym0 and sym1) and abs(ret) > REBASE_SUSPECT_PCT:
+                        conflict = True
+                    rebase = None
+                    if conflict:
+                        target = sym1 or sec_primary.get(sid)
+                        c0 = _chart_close(charts, sid, rec.get("data_asof"))
+                        c1 = _chart_close(charts, sid, later.get("data_asof"))
+                        # charts.json 차트는 '현재 primary' 의 시계열이므로, 나중 스냅샷의 심볼이
+                        # 현재 primary 와 같을 때만 그 차트로 리베이스한다.
+                        if target and target == sec_primary.get(sid) and c0 and c1:
+                            rret = (c1 / c0 - 1.0) * 100.0
+                            rebase = {"fromSymbol": sym0, "toSymbol": target, "fromPrice": r(c0, 2),
+                                      "toPrice": r(c1, 2), "retPct": round(rret, 2), "source": "charts.json"}
+                            ret = rret
+                            row["price"] = r(c0, 2)       # 화면 표시용 기준가를 새 ETF 기준으로
+                            row["sectorSymbol"] = target
+                            row["rebased"] = True
+                        else:
+                            rebase = {"fromSymbol": sym0, "toSymbol": target, "excluded": True}
+                    if rebase:
+                        row["rebase"] = rebase
+                    if rebase and rebase.get("excluded"):
+                        # 시계열을 구할 수 없으면 가짜 수익률로 채점하지 않고 안전하게 제외
+                        row.update({"status": "excluded", "result": "excluded_rebase",
+                                    "resultLabel": "채점 제외(대표 ETF 교체)",
+                                    "gradedDate": later.get("data_asof"),
+                                    "note": (row.get("note") or "") + " · 대표 ETF 교체로 비교 불가 — 채점 제외"})
                     else:
-                        hit = abs(ret) < NEUTRAL_BAND_PCT
-                    row.update({"status": "hit" if hit else "miss", "hit": hit,
-                                "retPct": round(ret, 2), "gradedDate": later.get("data_asof")})
+                        if d == "상향":
+                            hit = ret >= NEUTRAL_BAND_PCT
+                        elif d == "하향":
+                            hit = ret <= -NEUTRAL_BAND_PCT
+                        else:
+                            hit = abs(ret) < NEUTRAL_BAND_PCT
+                        upd = {"status": "hit" if hit else "miss", "hit": hit,
+                               "retPct": round(ret, 2), "gradedDate": later.get("data_asof")}
+                        if rebase:
+                            upd["note"] = (row.get("note") or "") + (
+                                f" · 대표 ETF 교체({sym0 or '구'}→{rebase.get('toSymbol')}) — 새 ETF 종가 시계열로 리베이스")
+                        row.update(upd)
             rows.append(row)
 
     for s in sectors:
@@ -395,6 +481,8 @@ def build_prophet_section(sectors_doc, history_doc):
         direction_counts[d] = direction_counts.get(d, 0) + 1
     graded = [x for x in rows if x["status"] in ("hit", "miss")]
     hits = sum(1 for x in graded if x.get("hit"))
+    excluded_rebase = [x for x in rows if x["status"] == "excluded"]
+    rebased_rows = [x for x in graded if x.get("rebased")]
     sunny = [s for s in sectors if (s.get("weather") or 0) >= 61]
     cloudy = [s for s in sectors if s.get("weather") is not None and s["weather"] <= 40]
 
@@ -425,7 +513,20 @@ def build_prophet_section(sectors_doc, history_doc):
         "lastRecordedAt": records[-1].get("recorded_at") if records else None,
         "forecastCount": forecast_count,
         "graded": len(graded), "hits": hits, "hitRate": rate_of(hits, len(graded)),
-        "pct": pct_of(hits, len(graded)), "pending": len(rows) - len(graded),
+        "pct": pct_of(hits, len(graded)), "pending": len([x for x in rows if x["status"] == "pending"]),
+        "excludedRebase": len(excluded_rebase),
+        "rebasedCount": len(rebased_rows),
+        "rebaseNote": ("대표 ETF 가 교체된 섹터는 두 스냅샷의 symbol 이 다르면 새 ETF 의 실측 종가 시계열"
+                       "(charts.json)로 과거 기준가를 다시 잡아 수익률을 계산하고, 시계열을 구할 수 없으면 "
+                       "가짜 수익률로 채점하지 않고 excluded_rebase 로 제외합니다."),
+        "rebasedRows": [{"sectorId": x.get("sectorId"), "asOf": x.get("asOf"), "gradedDate": x.get("gradedDate"),
+                         "fromSymbol": (x.get("rebase") or {}).get("fromSymbol"),
+                         "toSymbol": (x.get("rebase") or {}).get("toSymbol"),
+                         "retPct": x.get("retPct"), "hit": x.get("hit")} for x in rebased_rows],
+        "excludedRebaseRows": [{"sectorId": x.get("sectorId"), "asOf": x.get("asOf"),
+                                "gradedDate": x.get("gradedDate"),
+                                "fromSymbol": (x.get("rebase") or {}).get("fromSymbol"),
+                                "toSymbol": (x.get("rebase") or {}).get("toSymbol")} for x in excluded_rebase],
         "directionCounts": direction_counts,
         "sunnyCount": len(sunny), "cloudyCount": len(cloudy),
         "sunnySectors": [{"id": s["id"], "name": s["name"], "icon": s["icon"], "weather": s["weather"]} for s in sunny],
@@ -1090,7 +1191,9 @@ def main():
     miniapp_doc = fetched.get("miniapp") or {}
 
     crash_section, crash_by_date, band_by_date = build_crash_section(crash_doc, sectors_doc)
-    prophet_section, prophet_rows, weather_by_date, divergence_by_date = build_prophet_section(sectors_doc, history_doc)
+    charts_doc = fetch_prophet_charts()
+    print(f"[fetch] prophet_charts   {'live' if charts_doc else 'FAIL'}     {PROPHET_CHARTS_SRC['url']}")
+    prophet_section, prophet_rows, weather_by_date, divergence_by_date = build_prophet_section(sectors_doc, history_doc, charts_doc)
     alias = build_alias(sectors_doc)
     sec_meta = {s["id"]: s for s in prophet_section["sectors"]}
     (deriv_section, dr_rows, symbols, preds,
@@ -1168,6 +1271,7 @@ def main():
     print(f"  h5 {overall_h5['hits']}/{overall_h5['n']} ({overall_h5['pct']}%) Brier {overall_h5['meanBrier']}")
     print(f"  종합 {overall_pooled['hits']}/{overall_pooled['n']} ({overall_pooled['pct']}%) Brier {overall_pooled['meanBrier']} (균등 추측 기준 0.6667)")
     print(f"예언자: 스냅샷 {prophet_section['historyRecords']}일 × {prophet_section['sectorCount']}섹터 = {prophet_section['forecastCount']}건 · 채점 {prophet_section['graded']}건 · 방향 {prophet_section['directionCounts']}")
+    print(f"  대표 ETF 교체 리베이스 {prophet_section['rebasedCount']}건 · 채점 제외 {prophet_section['excludedRebase']}건")
     dvp = prophet_section.get("divergence") or {}
     print(f"  뉴스/주가 괴리: 추적 {dvp.get('tracked', 0)}건 (🟢 바닥 매집 {dvp.get('accumulation', {}).get('tracked', 0)} · 🔴 고점 물량 {dvp.get('distribution', {}).get('tracked', 0)}) · 채점 {dvp.get('graded', 0)}건 → {dvp.get('statusText')}")
     print(f"크래시: {crash_section['score']} ({crash_section['bandLabel']}·{crash_section['statusText']}) · VIX {crash_section['vix']} · 6거래일 변화 {crash_section['change']}")
