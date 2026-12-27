@@ -43,6 +43,14 @@ REBASE_SUSPECT_PCT = 20.0  # 예언자 대표 ETF 교체 의심 임계값 — sy
 PUT_WALL_SUPPORT_PCT = 5.0  # 풋 벽 지지: 현재가가 풋 벽 위 0~5%
 CALL_WALL_ROOM_PCT = 3.0    # 콜 벽 여유: 현재가에서 콜 벽까지 3% 이상
 TRIPLE_TOL_PCT = 1.5        # 3중 합류: VPOC·옵션벽 가격대 ±1.5% 안에 150·300일선이 함께 있는지
+# ---------------------------------------------------------------------------
+# 확신도 2단 배지 (2026-12-27 읽기 전용 백테스트 scratch/winrate-gate-bt/NOTES.md)
+#   박스확률 ≥ 40% → 고확신, < 40% → 저확신. 하드 제외 없이 표시만 한다.
+#   교차 확인 축: 확률 1·2위 격차 ≥ 11%p (top2gap), 같은 방향의 확신도 신호.
+#   저신뢰 참고 배지 4종(crash≥35·vix_backwardation·vix≥20·near_neutral)은
+#   표본 부족·기간 교란으로 하드 제외 근거가 약해 집계는 그대로 두고 배지·근거만 붙인다.
+BOX_CONF_HIGH_PCT = 40.0
+TOP2GAP_CONF_HIGH_PP = 11.0
 
 SIBLINGS = ROOT.parent
 SOURCES = {
@@ -828,6 +836,8 @@ def combo_defs():
              test=lambda p: p.get("_crash") is not None and p["_crash"] < 35),
         dict(id="crash_ge35", label="크래시 35 이상", group="macro", detail="기록일 위험지수 ≥ 35",
              apps=["crash"], signalCount=1,
+             reliability="low",
+             reliabilityNote="위험지수 기록이 최근 12거래일(12/9~24)뿐 · 반도체 3종목은 반대로 위험지수≥35 쪽이 더 좋음(38.1% vs 28.7%)",
              test=lambda p: p.get("_crash") is not None and p["_crash"] >= 35),
         dict(id="crash_lt35_sunny", label="크래시 35 미만 + 섹터 맑음", group="macro",
              detail="위험지수 < 35 · 기상 61+",
@@ -849,6 +859,8 @@ def combo_defs():
              test=lambda p: p.get("vix") is not None and p["vix"] < 20),
         dict(id="vix_ge20", label="VIX 20 이상", group="macro", detail="기록일 VIX ≥ 20",
              apps=["derivatives"], signalCount=1,
+             reliability="low",
+             reliabilityNote="11~12월에만 존재(기간 교란) · 11월 5거래일은 오히려 반대 · 기간 통째 제외보다 lift가 작음",
              test=lambda p: p.get("vix") is not None and p["vix"] >= 20),
         dict(id="put_wall_support", label="풋 벽 지지", group="option", detail="현재가가 풋 벽 위 0~5%",
              apps=["derivatives"], signalCount=1,
@@ -868,9 +880,20 @@ def combo_defs():
         dict(id="dir_top", label="방향성 우세", group="prob", detail="상방·하방 확률이 최대",
              apps=["derivatives"], signalCount=1,
              test=lambda p: p.get("_top") in ("bull", "bear")),
-        dict(id="near_neutral", label="예측 혼조 근접", group="prob", detail="최대-차순위 확률 차 ≤ 5%p",
+        dict(id="near_neutral", label="예측 혼조 근접", group="prob", detail="상승·하락 확률 차 ≤ 2%p (방향 거의 동률)",
              apps=["derivatives"], signalCount=1,
+             reliability="low",
+             reliabilityNote="5거래일에서만 약한 신호 · 12월 반전 · 3거래일은 신호 없음 (하드 제외 아님)",
              test=lambda p: bool(p.get("nearNeutral"))),
+        # --- 2026-12-27 확신도 2단 (고확신/저확신) 별도 누적 줄: 박스확률 ≥ 40% 기준, 하드 제외 아님 ---
+        dict(id="box_conf_high", label="박스확률 40% 이상", group="prob",
+             detail="표시 박스 확률 ≥ 40% · 고확신 구간 (전진 검증 중)",
+             apps=["derivatives"], signalCount=1, keepEmpty=True, confidence="high",
+             test=lambda p: _box_prob(p) is not None and _box_prob(p) >= BOX_CONF_HIGH_PCT),
+        dict(id="box_conf_low", label="박스확률 40% 미만", group="prob",
+             detail="표시 박스 확률 < 40% · 저확신 구간 (하드 제외 아님)",
+             apps=["derivatives"], signalCount=1, keepEmpty=True, confidence="low",
+             test=lambda p: _box_prob(p) is not None and _box_prob(p) < BOX_CONF_HIGH_PCT),
         dict(id="put_wall_support_dte_ge3", label="풋 벽 지지 + 만기 3일 이상", group="option",
              detail="풋 벽 위 0~5% · DTE ≥ 3일",
              apps=["derivatives"], signalCount=2,
@@ -880,6 +903,8 @@ def combo_defs():
         dict(id="vix_backwardation", label="VIX 백워데이션 브레이크", group="macro",
              detail="VIX > VIX3M (단기 패닉 역전 ≥ 1.0) · 상방 확률 억제",
              apps=["derivatives"], signalCount=1, keepEmpty=True,
+             reliability="low",
+             reliabilityNote="11~12월 고변동 11거래일치뿐 · 95% CI가 0을 포함(노이즈와 구분 불가) · VIX≥20의 부분집합",
              test=lambda p: bool(p.get("_vix_back"))),
         dict(id="vpoc_wall_confluence", label="VPOC + 옵션벽 합류", group="option",
              detail="현물 매물대 VPOC가 풋/콜 벽과 1% 안 겹침(콘크리트 지지/저항)",
@@ -907,6 +932,15 @@ def combo_defs():
              apps=["miniapp"], signalCount=1, keepEmpty=True,
              test=lambda p: (p.get("_briefing") or {}).get("tone") == "긍정"),
     ]
+
+
+def _box_prob(p):
+    """예측 레코드의 표시 박스 확률(0~100). 없으면 None."""
+    v = (p.get("_probs") or {}).get("box")
+    try:
+        return float(v) if v is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
 def build_combos(preds, baseline_pct):
@@ -939,6 +973,9 @@ def build_combos(preds, baseline_pct):
             "pct": pooled["pct"], "n": pooled["n"], "hits": pooled["hits"],
             "sampleOk": sample_ok, "minSample": MIN_SAMPLE,
             "status": "ok" if sample_ok else "accumulating", "statusText": status_text,
+            "reliability": spec.get("reliability"),
+            "reliabilityNote": spec.get("reliabilityNote"),
+            "confidence": spec.get("confidence"),
             "rank": None,
         })
     ok = [c for c in combos if c["sampleOk"]]
@@ -993,6 +1030,8 @@ def build_comparison(combos, deriv_section, prophet_section, baseline_pooled, gr
             "apps": c["apps"], "appLabels": c["appLabels"],
             "pct": c["pooled"]["pct"], "n": c["pooled"]["n"], "hits": c["pooled"]["hits"],
             "liftPp": c["liftPp"], "sampleOk": c["sampleOk"], "rank": c["rank"],
+            "reliability": c.get("reliability"), "reliabilityNote": c.get("reliabilityNote"),
+            "confidence": c.get("confidence"),
             "h3Pct": c["h3"]["pct"], "h5Pct": c["h5"]["pct"],
         }
         if entry["n"] and entry["pct"] is not None:
@@ -1255,7 +1294,7 @@ def main():
         "rules": {
             "derivatives": deriv_section["scoringRule"],
             "prophet": prophet_section["gradingRule"],
-            "combos": f"파생 레이더 예측 레코드에 기록일 기준 크래시 위험지수(근사)·예언자 섹터 기상(기록일 스냅샷)·옵션 벽·VIX·PCR·확률을 붙여 조건별로 나눈 뒤, 3·5거래일 합산(종합) 적중률을 비교합니다. 채점 {MIN_SAMPLE}건 이상만 랭킹 자격을 주고, 그 미만은 '표본 축적 중'으로 표시합니다.",
+            "combos": f"파생 레이더 예측 레코드에 기록일 기준 크래시 위험지수(근사)·예언자 섹터 기상(기록일 스냅샷)·옵션 벽·VIX·PCR·확률을 붙여 조건별로 나눈 뒤, 3·5거래일 합산(종합) 적중률을 비교합니다. 채점 {MIN_SAMPLE}건 이상만 랭킹 자격을 주고, 그 미만은 '표본 축적 중'으로 표시합니다. ⚠️ 저신뢰 배지는 2026-12-27 백테스트에서 하드 제외 근거가 약했던 조합(크래시 35 이상·VIX 백워데이션·VIX 20 이상·예측 혼조 근접)에 붙는 참고 표시이고, 고확신/저확신은 표시 박스확률 40% 기준 2단 표시(전진 검증용, 집계 제외 아님)입니다.",
             "crash": crash_section["formulaNote"],
             "quant": quant_section["note"],
             "mnav": mnav_section["note"],

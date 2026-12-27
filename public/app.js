@@ -41,6 +41,26 @@
   const comma = (v) => (v == null || isNaN(Number(v)) ? '—' : Number(v).toLocaleString('en-US'));
   const shortDate = (s) => (s ? String(s).slice(5, 10) : '—');
 
+  /* 확신도 2단 배지 — 표시 박스확률 ≥40% 고확신 / <40% 저확신 (2026-12-27 백테스트, 하드 제외 아님) */
+  const CONF_BOX_HIGH = 40;
+  const CONF_TITLE = {
+    high: '고확신 구간 — 표시 박스확률 ≥40% · 2026-12-27 백테스트(80거래일): 3일 47.9% · 5일 40.1% (전진 검증 중)',
+    low: '저확신 구간 — 표시 박스확률 <40% · 백테스트: 3일 37.9% · 5일 32.5% · 하드 제외 아님, 참고 표시'
+  };
+  function confTier(boxPct) {
+    if (boxPct == null || isNaN(Number(boxPct))) return null;
+    return Number(boxPct) >= CONF_BOX_HIGH ? 'high' : 'low';
+  }
+  function confBadge(tier) {
+    if (!tier) return '';
+    return '<span class="conf-badge ' + tier + '" title="' + esc(CONF_TITLE[tier] || '') + '">' + (tier === 'high' ? '고확신' : '저확신') + '</span>';
+  }
+  function relBadge(c) {
+    if (!c || c.reliability !== 'low') return '';
+    return '<span class="rel-badge low" title="' + esc(c.reliabilityNote || '') + '">⚠️ 저신뢰</span>';
+  }
+  function confOf(c) { return c && (c.confidence === 'high' || c.confidence === 'low') ? c.confidence : null; }
+
   function lsGet(k) { try { return window.localStorage.getItem(k); } catch (e) { return null; } }
   function lsSet(k, v) { try { window.localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
 
@@ -222,7 +242,7 @@
     const d = state.data;
     const base = d.baseline.pooledPct;
     const minN = d.baseline.minSample || 10;
-    $('#comboLead').innerHTML = '기준선은 <b>전체 종합 ' + pct(base) + '</b> (' + d.baseline.pooled.hits + '/' + d.baseline.pooled.n + '). 조합이 기준선보다 높으면 <b class="good">▲</b>, 낮으면 <b class="neg">▼</b>로 표시합니다. 채점 <b>' + minN + '건</b> 이상만 랭킹 자격을 주고, 그 미만은 <b class="warn">표본 축적 중</b>으로 솔직하게 남깁니다.';
+    $('#comboLead').innerHTML = '기준선은 <b>전체 종합 ' + pct(base) + '</b> (' + d.baseline.pooled.hits + '/' + d.baseline.pooled.n + '). 조합이 기준선보다 높으면 <b class="good">▲</b>, 낮으면 <b class="neg">▼</b>로 표시합니다. 채점 <b>' + minN + '건</b> 이상만 랭킹 자격을 주고, 그 미만은 <b class="warn">표본 축적 중</b>으로 솔직하게 남깁니다. 하드 제외 근거가 약한 조합에는 <b class="warn">⚠️ 저신뢰</b> 참고 배지, 표시 박스확률 <b>{40}%</b> 기준 확신도 2단(<b class="good">고확신</b>/<b>저확신</b>)은 별도 누적 줄로 표시합니다.'.replace('{40}', CONF_BOX_HIGH);
 
     const counts = {};
     d.combos.forEach((c) => { counts[c.group] = (counts[c.group] || 0) + 1; });
@@ -268,8 +288,9 @@
         '    <div class="combo-cond">',
         '      <span class="rank-badge' + rankCls + '">' + rankTx + '</span>',
         '      <div class="combo-text">',
-        '        <div class="combo-label">' + esc(c.label) + '</div>',
+        '        <div class="combo-label">' + esc(c.label) + (relBadge(c) || confOf(c) ? ' <span class="combo-badges">' + relBadge(c) + confBadge(confOf(c)) + '</span>' : '') + '</div>',
         '        <div class="combo-detail">' + esc(c.detail) + ' · ' + esc(c.groupLabel) + '</div>',
+        (c.reliability === 'low' && c.reliabilityNote ? '        <div class="combo-caveat">⚠️ ' + esc(c.reliabilityNote) + '</div>' : ''),
         '        <div class="combo-sub">' + sub + '</div>',
         '      </div>',
         '    </div>',
@@ -324,6 +345,7 @@
         '<span class="prob box' + (r.top === 'box' ? ' top' : '') + '">박스 ' + p.box + '%</span>' +
         '<span class="prob bear' + (r.top === 'bear' ? ' top' : '') + '">하방 ' + p.bear + '%</span>' +
         (r.brier != null ? '<span class="prob">Brier ' + num(r.brier, 4) + '</span>' : '') +
+        confBadge(confTier(p.box)) +
         '</div>';
     }
 
@@ -809,13 +831,15 @@
       '<div class="cmp-row' + (it.sampleOk ? '' : ' is-ref') + '">',
       '  <div class="cmp-top">',
       kindBadge(it),
+      relBadge(it),
+      confBadge(confOf(it)),
       '    <span class="cmp-label">' + esc(it.label) + '</span>',
       '    <span class="cmp-val ' + cls + '">' + pct(it.pct) + '</span>',
       '    <span class="cmp-n">' + it.hits + '/' + it.n + '</span>',
       '  </div>',
       '  <div class="cmp-track"><div class="cmp-fill' + fillCls + '" style="width:' + w + '%"></div><div class="cmp-base" style="left:' + Math.max(0, Math.min(100, Number(base) || 0)) + '%"></div></div>',
       '  <div class="cmp-sub">',
-      '    <span>' + (emojis ? emojis + ' ' : '') + esc(it.detail || '') + '</span>',
+      '    <span>' + (emojis ? emojis + ' ' : '') + esc(it.detail || '') + (it.reliability === 'low' && it.reliabilityNote ? ' <span class="cmp-caveat">⚠️ ' + esc(it.reliabilityNote) + '</span>' : '') + '</span>',
       '    <span>' + liftHtml + refTag + '</span>',
       '  </div>',
       '</div>'

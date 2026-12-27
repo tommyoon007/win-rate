@@ -214,6 +214,14 @@ header{padding:14px 0 2px}
 .rank-badge.none{background:transparent;border:1px dashed var(--line-strong);color:var(--faint)}
 .combo-text{min-width:0}
 .combo-label{font-size:13px;font-weight:800;line-height:1.3;word-break:keep-all}
+.combo-badges{display:inline-flex;flex-wrap:wrap;gap:3px;vertical-align:middle;margin-left:2px}
+.combo-caveat{font-size:10px;color:var(--warn);margin-top:2px;line-height:1.38;word-break:keep-all;opacity:.95}
+.rel-badge,.conf-badge{display:inline-flex;align-items:center;gap:2px;font-size:9.5px;font-weight:800;padding:1px 6px;border-radius:6px;border:1px solid var(--line-strong);white-space:nowrap;line-height:1.4;vertical-align:middle}
+.rel-badge.low{color:var(--warn);background:var(--warn-soft);border-color:rgba(247,185,85,.4)}
+.conf-badge.high{color:var(--pos);background:var(--pos-soft);border-color:rgba(61,220,151,.35)}
+.conf-badge.low{color:var(--muted);background:var(--surface-3);border-color:var(--line-strong)}
+.row-probs .conf-badge,.cmp-top .rel-badge,.cmp-top .conf-badge{flex:0 0 auto}
+.cmp-caveat{color:var(--warn);font-weight:600}
 .combo-detail{font-size:10.5px;color:var(--faint);margin-top:1px;line-height:1.35;word-break:keep-all}
 .combo-sub{font-size:10.5px;margin-top:2px;color:var(--muted);line-height:1.4;word-break:keep-all}
 .combo-sub .lift-up{color:var(--pos);font-weight:700}
