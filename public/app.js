@@ -454,8 +454,8 @@
     const base = state.data.baseline ? state.data.baseline.pooledPct : null;
     if ($('#mtBadge')) $('#mtBadge').textContent = mt.badge || '참고용 · 기존 3·5거래일 집계 미포함';
     if ($('#mtLead')) {
-      $('#mtLead').innerHTML = '<b class="gold">참고용</b> · ' + esc(mt.note || '') +
-        '<br>근월 옵션 IV(σ)를 10·20거래일로 환산한 밴드 <b>S×(1±0.5×σ×√(h/252))</b>로 상방/박스/하방을 판정합니다. 기존 3·5거래일 점수·랭킹에는 포함되지 않습니다.';
+      $('#mtLead').innerHTML = esc(mt.note || '') +
+        '<br>근월 옵션 IV(σ)를 10·20거래일로 환산한 밴드 S×(1±0.5×σ×√(h/252))로 상방/박스/하방을 판정합니다. 기존 3·5거래일 점수·랭킹에는 포함되지 않습니다.';
     }
     const st = mt.stats || {};
     const sum = mt.summary || {};
