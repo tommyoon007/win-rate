@@ -422,3 +422,27 @@ footer{padding:4px 0 12px}
   .cmp-label{font-size:12px}
   .cmp-val{font-size:13.5px}
 }
+
+/* ---------- ④-b 📏 중기 참고 성적표 (10·20거래일 · 참고용) ---------- */
+.ref-badge{display:inline-flex;align-items:center;font-size:10px;font-weight:800;line-height:1.35;padding:3px 8px;border-radius:999px;color:var(--gold);background:var(--gold-soft);border:1px solid rgba(245,196,83,.42);max-width:100%;word-break:keep-all}
+.mt-card{border-color:rgba(245,196,83,.28)}
+.mt-summary{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin:2px 0 10px}
+.mt-stat{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:9px 10px;min-width:0}
+.mt-h{font-size:10.5px;color:var(--muted);font-weight:800;line-height:1.35;word-break:keep-all}
+.mt-big{font-size:24px;font-weight:800;letter-spacing:-.6px;line-height:1.1;margin-top:2px}
+.mt-sub{font-size:10px;color:var(--faint);margin-top:2px;line-height:1.4;word-break:keep-all}
+.mt-line{display:flex;justify-content:space-between;align-items:baseline;gap:6px;flex-wrap:wrap;font-size:10.5px;color:var(--muted);margin-top:4px;line-height:1.35}
+.mt-line b{color:var(--text);font-weight:800}
+.mt-table col.col-s{width:74px}
+.mt-table col.col-n{width:42px}
+.mt-table td{padding:7px 3px}
+.rate-sub2{font-size:9.5px;color:var(--faint);margin-top:1px;white-space:nowrap}
+.mt-table .rate-main{font-size:13.5px}
+@media(max-width:379px){
+  .mt-stat{padding:8px}
+  .mt-big{font-size:21px}
+  .mt-table col.col-s{width:67px}
+  .mt-table col.col-n{width:38px}
+  .mt-table .rate-main{font-size:12.5px}
+  .mt-line{font-size:10px}
+}

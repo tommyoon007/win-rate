@@ -21,9 +21,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import math
+import re
 import sys
+import time
 import urllib.request
 import urllib.error
+import urllib.parse
+from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -1204,6 +1209,302 @@ def build_miniapp_section(doc):
 
 
 # ---------------------------------------------------------------------------
+# 📏 중기 참고 성적표 (10·20거래일) — 기존 3·5거래일 집계·랭킹과 완전 분리
+#   · 입력: 파생 레이더 예측 레코드(preds)의 spot·sigma·bull/box/bear·asOf
+#   · 시세: 미국 Yahoo Finance 일봉 종가 / 한국(지수·종목) 네이버 금융 fchart 일봉 종가
+#   · 경계: S × (1 ± 0.5 × σ × √(h/252))  — 근월 옵션 IV(σ)를 h거래일로 환산한 참고용 밴드
+#   · 1σ 안착: |종가/S − 1| ≤ σ × √(h/252)  (S = 예측일 화면 기준가 spot)
+#   · 이 함수의 결과는 baseline·summary·combos·comparison·symbols 계산에 일절 쓰지 않는다.
+# ---------------------------------------------------------------------------
+MEDIUM_HORIZONS = (10, 20)
+MEDIUM_BAND_MULT = 0.5
+MEDIUM_YEAR_DAYS = 252
+MEDIUM_CACHE_PATH = ROOT / "data" / "medium_term_cache.json"
+MEDIUM_UA = "win-rate-score/1.0"   # Pickle 이름을 넣지 않는 일반 UA
+MEDIUM_NOTE = "근월 옵션 IV를 h/252로 환산한 참고용 (차월물 IV와 다를 수 있음 · 기존 3·5일 집계와 완전 분리)"
+MEDIUM_RULE = (
+    "📏 중기 참고 성적표(10·20거래일) — 파생 레이더 예측 레코드의 근월 옵션 IV(σ)를 h/252로 환산한 "
+    "참고용 (차월물 IV와 다를 수 있음 · 기존 3·5일 집계와 완전 분리). 경계 = S × (1 ± 0.5 × σ × √(h/252)) "
+    "(S = 예측일 화면 기준가 spot, σ = 기록된 근월 IV 연율). 예측일로부터 h거래일 뒤 종가가 경계 위면 상방, "
+    "아래면 하방, 안이면 박스로 판정합니다. 적중 = 화면 표시 최대 확률 시나리오와 실제 결과 일치, "
+    "1σ 안착 = |종가/S − 1| ≤ σ × √(h/252). σ가 없거나 기준일 봉이 없는 레코드는 억지로 채우지 않고 제외 건수만 표기합니다. "
+    "기록된 σ가 있으면 sigmaSource(옵션 ATM IV·ATM 스트래들·VIX 대체·실현변동성)와 무관하게 같은 기준으로 포함합니다."
+)
+
+
+def _clean_rows(raw):
+    """[[date, close], ...] 정리 — 날짜 오름차순·중복 제거·유효값만."""
+    out = {}
+    for row in raw or []:
+        if not isinstance(row, (list, tuple)) or len(row) < 2:
+            continue
+        d, c = str(row[0]), row[1]
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):
+            continue
+        try:
+            cf = float(c)
+        except (TypeError, ValueError):
+            continue
+        if cf != cf or cf <= 0:
+            continue
+        out[d] = round(cf, 4)
+    return [[d, out[d]] for d in sorted(out)]
+
+
+def _http_text(url: str, headers=None, timeout: int = TIMEOUT, tries: int = 2):
+    last_err = None
+    hdrs = {"User-Agent": MEDIUM_UA, "Accept": "application/json", "Accept-Encoding": "identity"}
+    if headers:
+        hdrs.update(headers)
+    for i in range(tries):
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read().decode("utf-8", "replace")
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+            if i < tries - 1:
+                time.sleep(1.2 * (i + 1))
+    raise last_err
+
+
+def fetch_yahoo_daily(symbol: str):
+    """미국 종목 Yahoo Finance 일봉 종가 → [[YYYY-MM-DD, close], ...] (거래소 시간대 기준 날짜)."""
+    url = ("https://query1.finance.yahoo.com/v8/finance/chart/" + urllib.parse.quote(symbol)
+           + "?range=6mo&interval=1d")
+    doc = json.loads(_http_text(url))
+    res = ((doc.get("chart") or {}).get("result") or [None])[0]
+    if not isinstance(res, dict) or not res.get("timestamp"):
+        raise ValueError("yahoo chart empty")
+    ts = res.get("timestamp") or []
+    closes = (((res.get("indicators") or {}).get("quote") or [{}])[0] or {}).get("close") or []
+    tz = (res.get("meta") or {}).get("exchangeTimezoneName") or "America/New_York"
+    try:
+        from zoneinfo import ZoneInfo
+        zi = ZoneInfo(tz)
+        fmt = lambda t: dt.datetime.fromtimestamp(t, zi).strftime("%Y-%m-%d")  # noqa: E731
+    except Exception:  # noqa: BLE001
+        fmt = lambda t: dt.datetime.fromtimestamp(t, dt.timezone.utc).strftime("%Y-%m-%d")  # noqa: E731
+    raw = []
+    for t, c in zip(ts, closes):
+        if isinstance(c, (int, float)) and c == c and c > 0:
+            raw.append([fmt(t), c])
+    rows = _clean_rows(raw)
+    if not rows:
+        raise ValueError("yahoo chart empty")
+    return rows
+
+
+def fetch_naver_daily(symbol: str, count: int = 150):
+    """한국 지수·종목 네이버 금융 fchart 일봉 종가 → [[YYYY-MM-DD, close], ...]."""
+    code = {"KS200": "KPI200", "KOSDAQ": "KQI150"}.get(symbol, symbol)
+    scale = 0.01 if code == "KQI150" else 1.0  # 코스닥150은 1/100 포인트 표기
+    url = ("https://fchart.stock.naver.com/sise.nhn?symbol=" + urllib.parse.quote(code)
+           + f"&timeframe=day&count={count}&requestType=0")
+    text = _http_text(url, headers={"Referer": "https://finance.naver.com/", "Accept": "*/*"})
+    raw = []
+    for m in re.finditer(r'<item data="([^"]+)"', text):
+        parts = m.group(1).split("|")
+        if len(parts) < 5:
+            continue
+        d, c = parts[0], parts[4]
+        if not re.fullmatch(r"\d{8}", d):
+            continue
+        try:
+            cv = float(str(c).replace(",", "")) * scale
+        except ValueError:
+            continue
+        if cv > 0:
+            raw.append([f"{d[:4]}-{d[4:6]}-{d[6:]}", cv])
+    rows = _clean_rows(raw)
+    if not rows:
+        raise ValueError("naver chart empty")
+    return rows
+
+
+def _load_medium_cache():
+    try:
+        doc = json.loads(MEDIUM_CACHE_PATH.read_text(encoding="utf-8"))
+        syms = doc.get("symbols")
+        return syms if isinstance(syms, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def load_medium_prices(preds):
+    """종목별 일봉 종가 — 라이브(야후·네이버) 우선, 실패 시 캐시 폴백, 없으면 실패로 기록."""
+    cache = _load_medium_cache()
+    keys = sorted({(p.get("market"), str(p.get("symbol"))) for p in preds if isinstance(p, dict) and p.get("symbol")})
+    prices = {}
+    meta = {"total": len(keys), "live": 0, "cache": 0, "failed": 0, "failedKeys": [], "cacheDoc": {}}
+    for idx, (market, symbol) in enumerate(keys):
+        key = f"{market}:{symbol}"
+        cached = cache.get(key) if isinstance(cache.get(key), dict) else None
+        cached_rows = _clean_rows((cached or {}).get("rows"))
+        live_rows = []
+        try:
+            live_rows = fetch_yahoo_daily(symbol) if market == "us" else fetch_naver_daily(symbol)
+        except Exception:  # noqa: BLE001
+            live_rows = []
+        if live_rows and (not cached_rows or live_rows[-1][0] >= cached_rows[-1][0]):
+            rows, source = live_rows, "live"
+            prov = "yahoo" if market == "us" else "naver"
+        elif cached_rows:
+            rows, source = cached_rows, "cache"
+            prov = (cached or {}).get("source") or ("yahoo" if market == "us" else "naver")
+        else:
+            rows, source, prov = [], None, None
+        if rows:
+            prices[key] = {"rows": rows, "source": source}
+            meta["live" if source == "live" else "cache"] += 1
+            meta["cacheDoc"][key] = {"source": prov, "rows": rows}
+        else:
+            meta["failed"] += 1
+            meta["failedKeys"].append(key)
+        if idx < len(keys) - 1:
+            time.sleep(0.1)  # 공개 시세 서버 예의 — 순차·간격 요청
+    return prices, meta
+
+
+def _top_keys(p):
+    probs = {"bull": p.get("bull"), "box": p.get("box"), "bear": p.get("bear")}
+    vals = [v for v in probs.values() if isinstance(v, (int, float))]
+    if len(vals) != 3:
+        return None, probs
+    m = max(vals)
+    return [k for k, v in probs.items() if v == m], probs
+
+
+def _brier_of(probs, result):
+    return round(sum((float(probs[k]) / 100.0 - (1.0 if k == result else 0.0)) ** 2
+                     for k in ("bull", "box", "bear")), 4)
+
+
+def build_medium_term_section(preds, prices, price_meta):
+    """10·20거래일 참고용 채점 — 기존 3·5거래일 집계에는 전혀 관여하지 않는 별도 최상위 블록."""
+    preds = [p for p in (preds or []) if isinstance(p, dict)]
+    excluded_reasons = {"missingSigma": 0, "missingProb": 0, "noSeries": 0, "noAsOfBar": 0}
+    sigma_src = Counter()
+    agg = {h: {"n": 0, "hits": 0, "brier": [], "w1": 0, "pending": 0,
+               "res": {"bull": 0, "box": 0, "bear": 0}} for h in MEDIUM_HORIZONS}
+    sym_map = {}
+    for p in preds:
+        key = f"{p.get('market')}:{p.get('symbol')}"
+        sym_map.setdefault(key, []).append(p)
+
+    def hblock_of(a):
+        n = a["n"]
+        return {
+            "n": n, "hits": a["hits"], "hitRate": rate_of(a["hits"], n), "pct": pct_of(a["hits"], n),
+            "meanBrier": r(sum(a["brier"]) / n, 4) if n else None,
+            "within1Sigma": a["w1"], "within1SigmaRate": rate_of(a["w1"], n), "within1SigmaPct": pct_of(a["w1"], n),
+            "pending": a["pending"], "resultCounts": dict(a["res"]),
+        }
+
+    symbols = []
+    excluded_total = 0
+    for key, rows in sym_map.items():
+        market = rows[0].get("market")
+        symbol = str(rows[0].get("symbol"))
+        display = SYMBOL_NAME_KR.get(symbol, symbol) if market == "kr" else symbol
+        series = ((prices.get(key) or {}).get("rows") or [])
+        date_idx = {row[0]: i for i, row in enumerate(series)}
+        sagg = {h: {"n": 0, "hits": 0, "brier": [], "w1": 0, "pending": 0} for h in MEDIUM_HORIZONS}
+        sexcl = 0
+        for p in rows:
+            if p.get("sigmaSource") is not None:
+                sigma_src[str(p.get("sigmaSource"))] += 1
+            tops, probs = _top_keys(p)
+            try:
+                sigma = float(p.get("sigma")) if p.get("sigma") is not None else None
+                spot = float(p.get("spot")) if p.get("spot") is not None else None
+            except (TypeError, ValueError):
+                sigma, spot = None, None
+            reason = None
+            if not sigma or sigma <= 0 or not spot or spot <= 0:
+                reason = "missingSigma"
+            elif not tops:
+                reason = "missingProb"
+            elif not series:
+                reason = "noSeries"
+            elif str(p.get("asOf")) not in date_idx:
+                reason = "noAsOfBar"
+            if reason:
+                excluded_reasons[reason] += 1
+                excluded_total += 1
+                sexcl += 1
+                continue
+            i = date_idx[str(p.get("asOf"))]
+            for h in MEDIUM_HORIZONS:
+                j = i + h
+                if j >= len(series):
+                    agg[h]["pending"] += 1
+                    sagg[h]["pending"] += 1
+                    continue
+                close = series[j][1]
+                band = MEDIUM_BAND_MULT * sigma * math.sqrt(h / MEDIUM_YEAR_DAYS)
+                one = sigma * math.sqrt(h / MEDIUM_YEAR_DAYS)
+                move = close / spot - 1.0
+                result = "bull" if move >= band else ("bear" if move <= -band else "box")
+                hit = result in tops
+                w1 = abs(move) <= one
+                brier = _brier_of(probs, result)
+                agg[h]["n"] += 1
+                agg[h]["hits"] += 1 if hit else 0
+                agg[h]["brier"].append(brier)
+                agg[h]["w1"] += 1 if w1 else 0
+                agg[h]["res"][result] += 1
+                sagg[h]["n"] += 1
+                sagg[h]["hits"] += 1 if hit else 0
+                sagg[h]["brier"].append(brier)
+                sagg[h]["w1"] += 1 if w1 else 0
+        hd = {}
+        for h in MEDIUM_HORIZONS:
+            b = hblock_of({**sagg[h], "res": {"bull": 0, "box": 0, "bear": 0}})
+            b.pop("resultCounts", None)
+            hd[f"h{h}"] = b
+        symbols.append({
+            "key": key, "market": market, "marketLabel": MARKET_LABEL.get(market, market),
+            "symbol": symbol, "displayName": display, "nRecords": len(rows),
+            "graded": hd["h10"]["n"] + hd["h20"]["n"],
+            "pending": hd["h10"]["pending"] + hd["h20"]["pending"],
+            "excluded": sexcl, "h10": hd["h10"], "h20": hd["h20"],
+            "lastAsOf": max(str(x.get("asOf")) for x in rows),
+        })
+    symbols.sort(key=lambda s: (0 if s["graded"] > 0 else 1,
+                                -(s["h10"]["hitRate"] if s["h10"]["hitRate"] is not None else -1),
+                                -s["h10"]["n"], -s["nRecords"], s["displayName"]))
+    h10, h20 = hblock_of(agg[10]), hblock_of(agg[20])
+    asofs = sorted({str(p.get("asOf")) for p in preds if p.get("asOf")})
+    return {
+        "title": "📏 중기 참고 성적표 (10·20거래일)",
+        "badge": "참고용 · 기존 3·5거래일 집계 미포함",
+        "referenceOnly": True,
+        "includedInMain": False,
+        "horizons": list(MEDIUM_HORIZONS),
+        "note": MEDIUM_NOTE,
+        "rule": MEDIUM_RULE,
+        "formula": {"bandMult": MEDIUM_BAND_MULT, "yearDays": MEDIUM_YEAR_DAYS, "sigmaRef": "spot",
+                    "band": "S × (1 ± 0.5 × σ × √(h/252))", "oneSigma": "S × (1 ± σ × √(h/252))"},
+        "priceSource": "미국: Yahoo Finance 일봉 종가 · 한국(지수·종목): 네이버 금융 fchart 일봉 종가",
+        "stats": {
+            "totalRecords": len(preds),
+            "gradedRecords": h10["n"] + h20["n"],
+            "pendingRows": h10["pending"] + h20["pending"],
+            "excludedRecords": excluded_total,
+            "excludedReasons": excluded_reasons,
+            "sigmaSources": dict(sigma_src),
+            "priceSymbols": {"total": price_meta["total"], "live": price_meta["live"], "cache": price_meta["cache"],
+                             "failed": price_meta["failed"], "failedKeys": price_meta["failedKeys"]},
+            "asOf": {"from": asofs[0] if asofs else None, "to": asofs[-1] if asofs else None},
+        },
+        "summary": {"h10": h10, "h20": h20, "graded": h10["n"] + h20["n"],
+                    "pending": h10["pending"] + h20["pending"], "excluded": excluded_total},
+        "symbols": symbols,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 메인
 # ---------------------------------------------------------------------------
 def main():
@@ -1238,6 +1539,10 @@ def main():
     (deriv_section, dr_rows, symbols, preds,
      overall_h3, overall_h5, overall_pooled) = build_derivatives_section(
         pred_doc, alias, crash_by_date, band_by_date, weather_by_date, sec_meta, divergence_by_date, miniapp_doc)
+
+    # 📏 중기 참고 성적표(10·20거래일) — 기존 3·5거래일 계산과 완전히 별도(뒤의 어떤 집계에도 쓰지 않음)
+    mt_prices, mt_price_meta = load_medium_prices(preds)
+    medium_term = build_medium_term_section(preds, mt_prices, mt_price_meta)
 
     baseline_pct = overall_pooled.get("pct")
     combos = build_combos(preds, baseline_pct)
@@ -1290,6 +1595,7 @@ def main():
         "comparison": comparison,
         "recent": recent,
         "symbols": symbols,
+        "mediumTerm": medium_term,
         "sources": source_meta,
         "rules": {
             "derivatives": deriv_section["scoringRule"],
@@ -1299,6 +1605,7 @@ def main():
             "quant": quant_section["note"],
             "mnav": mnav_section["note"],
             "miniapp": miniapp_section["note"],
+            "mediumTerm": MEDIUM_RULE,
         },
     }
 
@@ -1315,6 +1622,10 @@ def main():
     print(f"  뉴스/주가 괴리: 추적 {dvp.get('tracked', 0)}건 (🟢 바닥 매집 {dvp.get('accumulation', {}).get('tracked', 0)} · 🔴 고점 물량 {dvp.get('distribution', {}).get('tracked', 0)}) · 채점 {dvp.get('graded', 0)}건 → {dvp.get('statusText')}")
     print(f"크래시: {crash_section['score']} ({crash_section['bandLabel']}·{crash_section['statusText']}) · VIX {crash_section['vix']} · 6거래일 변화 {crash_section['change']}")
     print(f"종목 성적표: {len(symbols)}종목 · 최근 채점/대기 행 {len(recent)}개")
+    mt10, mt20 = medium_term["summary"]["h10"], medium_term["summary"]["h20"]
+    print(f"중기 참고(10·20거래일 · 기존 집계 미포함): 10일 {mt10['hits']}/{mt10['n']} ({mt10['pct']}%) · 1σ {mt10['within1SigmaPct']}% · 대기 {mt10['pending']} / "
+          f"20일 {mt20['hits']}/{mt20['n']} ({mt20['pct']}%) · 1σ {mt20['within1SigmaPct']}% · 대기 {mt20['pending']} · 제외 {medium_term['stats']['excludedRecords']}건 · "
+          f"시세 {mt_price_meta['live']}라이브/{mt_price_meta['cache']}캐시/{mt_price_meta['failed']}실패")
     mip = miniapp_section
     print(f"미니앱 4종: {mip['briefDetail']} · 추적 {mip['historyDates']}")
     if daily_trend:
@@ -1334,6 +1645,13 @@ def main():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
         print("wrote", path)
+    # 중기 참고용 시세 캐시 — 다음 실행에서 라이브 시세 실패 시 폴백(공개 일봉 종가만 저장)
+    cache_doc = {"version": 1, "updatedAt": generated_at.isoformat(timespec="seconds"),
+                 "note": "📏 중기 참고 성적표(10·20거래일) 채점용 일봉 종가 캐시 — 미국 Yahoo·한국 네이버 fchart 공개 시세",
+                 "symbols": mt_price_meta["cacheDoc"]}
+    MEDIUM_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
+    MEDIUM_CACHE_PATH.write_text(json.dumps(cache_doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    print("wrote", MEDIUM_CACHE_PATH)
 
 
 def _iso_key(v):

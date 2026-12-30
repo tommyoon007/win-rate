@@ -444,6 +444,80 @@
     $$('#symbolSort .chip').forEach((ch) => ch.classList.toggle('is-on', ch.dataset.sort === state.symbolSort));
   }
 
+  /* ---------------- ④-b 📏 중기 참고 성적표 (10·20거래일 · 참고용) ---------------- */
+  function renderMediumTerm() {
+    const mt = state.data && state.data.mediumTerm;
+    const card = $('#mtCard');
+    if (!card) return;
+    if (!mt || !mt.summary) { card.hidden = true; return; }
+    card.hidden = false;
+    const base = state.data.baseline ? state.data.baseline.pooledPct : null;
+    if ($('#mtBadge')) $('#mtBadge').textContent = mt.badge || '참고용 · 기존 3·5거래일 집계 미포함';
+    if ($('#mtLead')) {
+      $('#mtLead').innerHTML = '<b class="gold">참고용</b> · ' + esc(mt.note || '') +
+        '<br>근월 옵션 IV(σ)를 10·20거래일로 환산한 밴드 <b>S×(1±0.5×σ×√(h/252))</b>로 상방/박스/하방을 판정합니다. 기존 3·5거래일 점수·랭킹에는 포함되지 않습니다.';
+    }
+    const st = mt.stats || {};
+    const sum = mt.summary || {};
+    const statCard = (key, label) => {
+      const s = sum[key] || {};
+      const cls = rateCls(s.pct, base);
+      return [
+        '<div class="mt-stat">',
+        '  <div class="mt-h">' + esc(label) + ' · 방향 적중률</div>',
+        '  <div class="mt-big ' + cls + '">' + pct(s.pct) + '</div>',
+        '  <div class="mt-sub">' + esc(s.hits == null ? '—' : s.hits) + '/' + esc(s.n == null ? '—' : s.n) + ' 적중 · 채점 ' + esc(s.n == null ? '—' : s.n) + '건</div>',
+        '  <div class="mt-line"><span>1σ 내 안착률</span><b>' + pct(s.within1SigmaPct) + '</b></div>',
+        '  <div class="mt-line"><span>1σ 안착</span><span>' + esc(s.within1Sigma == null ? '—' : s.within1Sigma) + '/' + esc(s.n == null ? '—' : s.n) + '</span></div>',
+        '  <div class="mt-line"><span>대기</span><span>' + esc(s.pending == null ? '—' : s.pending) + '건</span></div>',
+        '</div>'
+      ].join('');
+    };
+    $('#mtSummary').innerHTML = statCard('h10', '10거래일') + statCard('h20', '20거래일');
+
+    const list = (mt.symbols || []).slice();
+    const cell = (s) => {
+      if (!s || !s.n) return '<span class="tiny-empty">대기</span>';
+      const cls = s.n < 3 ? 'muted' : rateCls(s.pct, base);
+      return '<div class="rate-main ' + cls + '">' + pct(s.pct) + '</div>' +
+        '<div class="rate-sub">' + s.hits + '/' + s.n + '</div>' +
+        '<div class="rate-sub2">1σ ' + pct(s.within1SigmaPct, 0) + '</div>';
+    };
+    $('#mtBody').innerHTML = list.length ? list.map((s) => {
+      const codeBits = [];
+      if (s.symbol !== s.displayName) codeBits.push(s.symbol);
+      codeBits.push(shortDate(s.lastAsOf) + ' 기준');
+      if (s.excluded) codeBits.push('제외 ' + s.excluded);
+      return [
+        '<tr>',
+        '  <td><div class="sym-cell"><span class="sym-flag">' + flag(s.market) + '</span><div class="sym-tx">',
+        '    <div class="sym-name">' + esc(s.displayName || s.symbol) + '</div>',
+        '    <div class="sym-code">' + esc(codeBits.join(' · ')) + '</div>',
+        '  </div></div></td>',
+        '  <td class="c-rate">' + cell(s.h10) + '</td>',
+        '  <td class="c-rate">' + cell(s.h20) + '</td>',
+        '  <td class="c-num"><span class="sym-n">' + esc(s.graded == null ? '—' : s.graded) + '건</span></td>',
+        '</tr>'
+      ].join('');
+    }).join('') : '<tr><td colspan="4"><div class="empty">아직 중기 참고 채점 데이터가 없습니다.</div></td></tr>';
+
+    const reasons = st.excludedReasons || {};
+    const excBits = [];
+    if (reasons.missingSigma) excBits.push('σ 없음 ' + reasons.missingSigma);
+    if (reasons.missingProb) excBits.push('확률 없음 ' + reasons.missingProb);
+    if (reasons.noSeries) excBits.push('시세 없음 ' + reasons.noSeries);
+    if (reasons.noAsOfBar) excBits.push('기준일 봉 없음 ' + reasons.noAsOfBar);
+    const ps = st.priceSymbols || {};
+    const asOf = st.asOf || {};
+    $('#mtNote').innerHTML = '방향 적중률 = 화면 표시 최대 확률 시나리오와 실제 상방/박스/하방 일치 · 1σ = |종가/기준가 − 1| ≤ σ√(h/252) 안착률 · 채점 3건 미만 종목은 참고용' +
+      '<br>제외 ' + esc(st.excludedRecords == null ? 0 : st.excludedRecords) + '건' + (excBits.length ? ' (' + esc(excBits.join(' · ')) + ')' : '') +
+      ' · 대기 ' + esc(st.pendingRows == null ? '—' : st.pendingRows) + '행(결과 확정 전)' +
+      '<br>시세: ' + esc(mt.priceSource || '—') + ' · ' + esc(ps.live == null ? '—' : ps.live) + '/' + esc(ps.total == null ? '—' : ps.total) + '종목 라이브' +
+      (ps.cache ? ' · 캐시 ' + esc(ps.cache) : '') +
+      (ps.failed ? ' · 실패 ' + esc(ps.failed) + (ps.failedKeys && ps.failedKeys.length ? ' (' + esc(ps.failedKeys.join(', ')) + ')' : '') : '') +
+      (asOf.from ? ' · 기록일 ' + esc(asOf.from) + ' ~ ' + esc(asOf.to) : '');
+  }
+
   /* ---------------- ⑤ context ---------------- */
   function renderContext() {
     const d = state.data;
@@ -625,7 +699,7 @@
   function renderRules() {
     const d = state.data;
     const r = d.rules || {};
-    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV', miniapp: '🧩 미니앱 4종 교차' };
+    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV', miniapp: '🧩 미니앱 4종 교차', mediumTerm: '📏 중기 참고(10·20거래일 · 기존 집계 미포함)' };
     $('#rulesBox').innerHTML = Object.keys(labels).filter((k) => r[k]).map((k) =>
       '<div class="rule-item"><b>' + labels[k] + '</b> — ' + esc(r[k]) + '</div>'
     ).join('');
@@ -912,6 +986,7 @@
     renderCombos();
     renderRecent();
     renderSymbols();
+    renderMediumTerm();
     renderContext();
     renderRules();
   }

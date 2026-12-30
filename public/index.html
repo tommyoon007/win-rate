@@ -12,7 +12,7 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=4">
+<link rel="stylesheet" href="/styles.css?v=5">
 </head>
 <body>
 <div class="wrap">
@@ -151,6 +151,26 @@
         </div>
         <p class="foot-note">채점 3건 미만 종목은 참고용 · 종목명 옆 🇺🇸/🇰🇷 는 시장 구분</p>
       </div>
+
+      <!-- 📏 중기 참고 성적표 (10·20거래일) — 기존 3·5거래일 집계와 완전 분리 -->
+      <div class="card mt-card" id="mtCard" hidden>
+        <div class="card-head">
+          <h2>📏 중기 참고 성적표 <small class="head-sub">10·20거래일</small></h2>
+          <span class="ref-badge" id="mtBadge">참고용 · 기존 3·5거래일 집계 미포함</span>
+        </div>
+        <p class="lead" id="mtLead"></p>
+        <div class="mt-summary" id="mtSummary"></div>
+        <div class="table-wrap">
+          <table class="sym-table mt-table">
+            <colgroup><col><col class="col-s"><col class="col-s"><col class="col-n"></colgroup>
+            <thead>
+              <tr><th>종목</th><th class="c-rate">10거래일</th><th class="c-rate">20거래일</th><th class="c-num">채점</th></tr>
+            </thead>
+            <tbody id="mtBody"></tbody>
+          </table>
+        </div>
+        <p class="foot-note" id="mtNote"></p>
+      </div>
     </section>
 
     <!-- ⑤ 현재 컨텍스트 -->
@@ -173,6 +193,6 @@
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/app.js?v=6"></script>
+<script src="/app.js?v=7"></script>
 </body>
 </html>
