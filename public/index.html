@@ -4,6 +4,24 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 <meta name="theme-color" content="#070b12">
+<script>
+/* 첫 진입·새로고침 시 항상 맨 위(① 종합 승률)에서 시작 — 브라우저 스크롤 복원·해시 점프 차단 */
+(function () {
+  if ('scrollRestoration' in history) history.scrollRestoration = 'manual';
+  function snapTop() {
+    var root = document.documentElement;
+    var prev = root.style.scrollBehavior;
+    root.style.scrollBehavior = 'auto';
+    window.scrollTo(0, 0);
+    root.style.scrollBehavior = prev;
+  }
+  window.addEventListener('pageshow', snapTop);
+  window.addEventListener('load', function () {
+    snapTop();
+    if (location.hash) { try { history.replaceState(null, '', location.pathname + location.search); } catch (e) {} }
+  });
+})();
+</script>
 <meta name="description" content="6개 주식·시장 앱(파생 레이더·예언자·크래시 레이더·퀀트투자·종목 레이더·MNAV)의 예측 기록과 실제 결과를 한눈에 모아 보는 통합 승률표. 일별·누적 승률 추이 그래프와 단일 신호·결합 신호 적중률 비교, 최근 채점 내역을 매일 자동 갱신합니다.">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -12,7 +30,7 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=6">
+<link rel="stylesheet" href="/styles.css?v=7">
 </head>
 <body>
 <div class="wrap">
@@ -234,7 +252,8 @@
   </footer>
 </div>
 
+<button class="to-top" id="toTopBtn" type="button" aria-label="맨 위 종합 승률로 이동" aria-hidden="true" tabindex="-1" title="맨 위 종합 승률로"><span class="tt-arrow" aria-hidden="true">↑</span><span class="tt-label">맨 위</span></button>
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/app.js?v=8"></script>
+<script src="/app.js?v=9"></script>
 </body>
 </html>

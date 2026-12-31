@@ -1133,6 +1133,21 @@
     renderRules();
   }
 
+  /* ---------------- 맨 위·섹션 이동 & 플로팅 ↑ 버튼 ---------------- */
+  function snapToTop() {
+    const root = document.documentElement;
+    const prev = root.style.scrollBehavior;
+    root.style.scrollBehavior = 'auto';
+    window.scrollTo(0, 0);
+    root.style.scrollBehavior = prev;
+  }
+  function scrollToTopSmooth() {
+    const reduce = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    if (reduce) { snapToTop(); return; }
+    try { window.scrollTo({ top: 0, left: 0, behavior: 'smooth' }); }
+    catch (e) { window.scrollTo(0, 0); }
+  }
+
   /* ---------------- events ---------------- */
   function bindEvents() {
     // nav tabs
@@ -1142,6 +1157,7 @@
       const id = t.dataset.target;
       setActiveTab(id);
       lsSet(LS.section, id);
+      if (id === 'secDash') { scrollToTopSmooth(); return; }
       const sec = document.getElementById(id);
       if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }));
@@ -1157,6 +1173,36 @@
         if (cur) setActiveTab(cur);
       });
     }, { passive: true });
+
+    // ↑ 맨 위 플로팅 버튼 — 320px 이상 내려가면 표시, 누르면 맨 위로(① 종합 승률)
+    const toTopBtn = $('#toTopBtn');
+    if (toTopBtn) {
+      const SHOW_AT = 320;
+      let toTopRaf = null;
+      let toTopTimer = null;
+      let hiding = false;
+      const applyTopState = () => {
+        const show = !hiding && window.scrollY > SHOW_AT;
+        toTopBtn.classList.toggle('is-show', show);
+        toTopBtn.setAttribute('aria-hidden', show ? 'false' : 'true');
+        toTopBtn.tabIndex = show ? 0 : -1;
+      };
+      window.addEventListener('scroll', () => {
+        if (hiding && window.scrollY <= SHOW_AT) hiding = false;
+        if (toTopRaf) return;
+        toTopRaf = requestAnimationFrame(() => { toTopRaf = null; applyTopState(); });
+      }, { passive: true });
+      toTopBtn.addEventListener('click', () => {
+        hiding = true;
+        setActiveTab('secDash');
+        lsSet(LS.section, 'secDash');
+        applyTopState();
+        scrollToTopSmooth();
+        clearTimeout(toTopTimer);
+        toTopTimer = setTimeout(() => { hiding = false; applyTopState(); }, 900);
+      });
+      applyTopState();
+    }
 
     // chart: compare chips + trend pointer
     const cmpChips = $('#compareChips');
@@ -1316,24 +1362,16 @@
     }
   }
 
-  function restoreSection() {
-    const sec = lsGet(LS.section);
-    if (!sec) return;
-    const el = document.getElementById(sec);
-    if (!el) return;
-    setTimeout(() => {
-      if (window.scrollY === 0) el.scrollIntoView({ block: 'start' });
-      $$('#navTabs .tab').forEach((t) => t.classList.toggle('is-active', t.dataset.target === sec));
-    }, 60);
-  }
-
   function init() {
     initTheme();
     initFilters();
     bindEvents();
+    snapToTop();
+    // 첫 진입·새로고침 시 항상 맨 위(① 종합 승률)에서 시작 — 저장된 섹션으로 자동 점프하지 않는다
     loadData()
-      .then(() => { restoreSection(); fetchLive(); })
+      .then(() => { snapToTop(); fetchLive(); })
       .catch(() => { toast('요약 데이터를 불러오지 못했습니다'); });
+    window.addEventListener('load', snapToTop);
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {
         navigator.serviceWorker.register('/sw.js').catch(() => { /* 설치 조건용 SW — 실패해도 앱 동작에는 영향 없음 */ });
