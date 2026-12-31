@@ -12,7 +12,7 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/png" href="/icon-192.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=5">
+<link rel="stylesheet" href="/styles.css?v=6">
 </head>
 <body>
 <div class="wrap">
@@ -38,6 +38,7 @@
       <button class="tab" type="button" data-target="secRecent">③ 최근 채점</button>
       <button class="tab" type="button" data-target="secSymbols">④ 종목별 성적표</button>
       <button class="tab" type="button" data-target="secContext">⑤ 현재 컨텍스트</button>
+      <button class="tab" type="button" data-target="secTreasure">⑥ 🏝️ 보물섬 TOP 5</button>
     </nav>
   </header>
 
@@ -84,6 +85,7 @@
         <p class="foot-note" id="compareNote"></p>
       </div>
 
+      <p class="medal-guide" id="medalGuide"></p>
       <div class="app-grid" id="appGrid"></div>
     </section>
 
@@ -177,6 +179,46 @@
     <section id="secContext" class="sec">
       <div class="ctx-grid" id="ctxGrid"></div>
     </section>
+
+    <!-- ⑥ 🏝️ 보물섬 시황 자동 TOP 5 (2분류 실전 추적 · 기존 3분류 집계 미포함) -->
+    <section id="secTreasure" class="sec">
+      <div class="card mt-card ts-card" id="tsCard">
+        <div class="card-head">
+          <h2>🏝️ 보물섬 시황 자동 TOP 5 <small class="head-sub">2분류 실전 추적</small></h2>
+          <span class="ref-badge" id="tsBadge">2분류 · 50% 기준선 · 기존 3분류 집계 미포함</span>
+        </div>
+        <p class="lead" id="tsLead"></p>
+        <div class="medal-row" id="tsMedal"></div>
+        <div class="ts-status" id="tsStatus"></div>
+
+        <div class="ts-sub-h">시황 자동 TOP 5 성적 <span>점수순 · 손익비순 · 전체(중복 제거)</span></div>
+        <div class="table-wrap">
+          <table class="sym-table ts-table" id="tsSummaryTable">
+            <colgroup><col><col class="col-s"><col class="col-s"><col class="col-s"></colgroup>
+            <thead>
+              <tr><th>구분</th><th class="c-rate">5거래일</th><th class="c-rate">10거래일</th><th class="c-rate">20거래일</th></tr>
+            </thead>
+            <tbody id="tsSummaryBody"></tbody>
+          </table>
+        </div>
+
+        <div class="ts-sub-h">장세별 성적 <span>전체(중복 제거) 기준</span></div>
+        <div class="table-wrap">
+          <table class="sym-table ts-table" id="tsRegimeTable">
+            <colgroup><col><col class="col-s"><col class="col-s"><col class="col-s"></colgroup>
+            <thead>
+              <tr><th>장세</th><th class="c-rate">5거래일</th><th class="c-rate">10거래일</th><th class="c-rate">20거래일</th></tr>
+            </thead>
+            <tbody id="tsRegimeBody"></tbody>
+          </table>
+        </div>
+
+        <div class="ts-sub-h">시황 자동 TOP 5 기록 스냅샷 <span id="tsDaysCount"></span></div>
+        <div class="ts-days" id="tsDays"></div>
+        <button class="more-btn" id="tsMore" type="button">더 보기</button>
+        <p class="foot-note" id="tsNote"></p>
+      </div>
+    </section>
   </main>
 
   <footer>
@@ -193,6 +235,6 @@
 </div>
 
 <div class="toast" id="toast" role="status" aria-live="polite"></div>
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=8"></script>
 </body>
 </html>

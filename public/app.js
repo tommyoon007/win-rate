@@ -28,7 +28,8 @@
     trendGeo: null,
     trendUid: 0,
     live: null,
-    loading: false
+    loading: false,
+    tsLimit: 3
   };
 
   const $ = (sel, el) => (el || document).querySelector(sel);
@@ -95,6 +96,28 @@
     if (d === '상향') return '<span class="sector-dir dir-up">▲ 상향</span>';
     if (d === '하향') return '<span class="sector-dir dir-down">▼ 하향</span>';
     return '<span class="sector-dir dir-flat">▬ 보합</span>';
+  }
+
+  /* ---------------- 🥇🥈🥉 신뢰도 메달 (서버 medals: 실제 표본·적중률 기준 통과 시에만) ---------------- */
+  function medalOf(key) {
+    return (state.data && state.data.medals && state.data.medals.apps && state.data.medals.apps[key]) || null;
+  }
+  function medalBadge(key) {
+    const m = medalOf(key);
+    if (!m) return '';
+    return '<span class="medal-badge ' + esc(m.medal || 'na') + '" title="' + esc(m.title || m.why || '') + '">' + esc(m.label || '') + '</span>';
+  }
+  function medalRowHtml(key) {
+    const m = medalOf(key);
+    if (!m) return '';
+    return '<div class="medal-row">' + medalBadge(key) + '<span class="medal-why">' + esc(m.why || '') + '</span></div>';
+  }
+  function renderMedalGuide() {
+    const el = $('#medalGuide');
+    if (!el) return;
+    const md = state.data && state.data.medals;
+    if (!md) { el.innerHTML = ''; return; }
+    el.innerHTML = '<b>' + esc(md.guide || '') + '</b>' + (md.guideSub ? '<span class="mg-sub">' + esc(md.guideSub) + '</span>' : '');
   }
 
   /* ---------------- header / meta ---------------- */
@@ -169,6 +192,7 @@
       '<div class="app-card">',
       '  <div class="app-top"><div class="app-name">📡 파생 레이더</div><a class="app-link" href="' + esc(dr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
       '  <div class="app-sub">미국·한국 옵션 확률 예측 · ' + esc(dr.updatedAtKst || '—') + ' 갱신</div>',
+      medalRowHtml('derivatives'),
       '  <div class="kpi-row">',
       '    <div class="kpi"><div class="kpi-num ' + rateCls(h3.pct, base) + '">' + pct(h3.pct) + '<small>3일</small></div><div class="kpi-lbl">' + h3.hits + '/' + h3.n + ' 적중</div></div>',
       '    <div class="kpi-sep"></div>',
@@ -188,6 +212,7 @@
       '<div class="app-card">',
       '  <div class="app-top"><div class="app-name">🔮 예언자</div><a class="app-link" href="' + esc(pr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
       '  <div class="app-sub">' + (pr.sectorCount || 15) + '개 글로벌 섹터 기상·기대수익률 · ' + esc(pr.updatedAtKst || '—') + ' 갱신</div>',
+      medalRowHtml('prophet'),
       '  <div class="kpi-row">',
       '    <div class="kpi"><div class="kpi-num">' + pr.forecastCount + '<small>건</small></div><div class="kpi-lbl">누적 섹터 예상 (' + pr.historyRecords + '일 × ' + pr.sectorCount + '섹터)</div></div>',
       '    <div class="kpi-sep"></div>',
@@ -206,6 +231,7 @@
       '<div class="app-card">',
       '  <div class="app-top"><div class="app-name">🛡️ 크래시 레이더</div><a class="app-link" href="' + esc(cr.url) + '" target="_blank" rel="noopener">열기 ↗</a></div>',
       '  <div class="app-sub">미국 증시 폭락 조기경보 위험지수(0~100) · ' + esc(cr.updatedAtKst || '—') + '</div>',
+      medalRowHtml('crash'),
       '  <div class="kpi-row">',
       '    <div class="kpi"><div class="kpi-num ' + crashCls(crashScore) + '">' + (crashScore == null ? '—' : crashScore) + '<small>/100</small></div><div class="kpi-lbl">' + esc(cr.bandLabel || '—') + ' · ' + esc(cr.statusText || '—') + '</div></div>',
       '    <div class="kpi-sep"></div>',
@@ -518,6 +544,120 @@
       (asOf.from ? ' · 기록일 ' + esc(asOf.from) + ' ~ ' + esc(asOf.to) : '');
   }
 
+  /* ---------------- ⑥ 🏝️ 보물섬 시황 자동 TOP 5 (2분류 실전 추적 · 기존 3분류 집계 미포함) ---------------- */
+  function fmtRR(rr) {
+    if (rr == null || isNaN(Number(rr))) return '—';
+    const v = Number(rr);
+    return '1:' + (v >= 10 ? v.toFixed(0) : v.toFixed(1));
+  }
+  function tsCls(p, n) {
+    if (p == null) return 'dim';
+    if (n < 10) return 'muted';
+    return p >= 50 ? 'good' : 'neg';
+  }
+  function tsRateCell(st) {
+    if (!st || !st.n) {
+      if (st && st.pending) return '<span class="tiny-empty">대기</span><div class="rate-sub2">' + st.pending + '행</div>';
+      return '<span class="tiny-empty">—</span>';
+    }
+    return '<div class="rate-main ' + tsCls(st.pct, st.n) + '">' + pct(st.pct) + '</div>' +
+      '<div class="rate-sub">' + st.wins + '/' + st.n + ' 상승</div>' +
+      '<div class="rate-sub2">평균 ' + (st.avgRet == null ? '—' : signed(st.avgRet, 2) + '%') + '</div>';
+  }
+  function tsPickHtml(p) {
+    const z = p.zero ? ('0자리 ' + p.zero.lb + ' ' + signed(p.zero.v, 2) + '% ' + (p.zero.up ? '▲지지' : '▼저항')) : '';
+    const lts = [];
+    if (p.rankScore) lts.push('<span class="ts-lt score">점수 #' + p.rankScore + '</span>');
+    if (p.rankRR) lts.push('<span class="ts-lt rr">손익비 #' + p.rankRR + '</span>');
+    const meta = ['$' + num(p.p, 2), '보물 ' + Math.round(Number(p.sc)) + '점', 'R:R ' + fmtRR(p.rr),
+      'S' + (p.stage == null ? '—' : p.stage), z].filter(Boolean).join(' · ');
+    const res = [5, 10, 20].map((h) => {
+      const v = p['r' + h];
+      if (!v) return '<span class="ts-res">' + h + '일 대기</span>';
+      return '<span class="ts-res ' + (v.win ? 'win' : 'lose') + '">' + h + '일 ' + signed(v.ret, 2) + '% ' + (v.win ? '▲' : '▼') + '</span>';
+    }).join('');
+    return '<div class="ts-pick">' +
+      '<div class="ts-pick-top"><b class="ts-tk">' + esc(p.t) + '</b><span class="ts-nm">' + esc(p.n || '') + '</span>' + lts.join('') + '</div>' +
+      '<div class="ts-pick-meta">' + esc(meta) + '</div>' +
+      '<div class="ts-pick-res">' + res + '</div>' +
+      '</div>';
+  }
+  function tsDayHtml(d) {
+    const picks = d.picks || [];
+    const due = d.due || {};
+    return '<div class="ts-day">' +
+      '<div class="ts-day-top"><span class="ts-day-date">' + esc(d.date) + ' (' + esc(weekdayShort(d.date)) + ')</span>' +
+      '<span class="tag gold">' + esc(d.regimeLabel || d.regime || '') + '</span>' +
+      '<span class="ts-day-meta">갱신 ' + esc(d.sourceUpdatedAtKst || '—') + ' · 후보 ' + (d.candidates == null ? '—' : d.candidates) + '종목</span></div>' +
+      (d.regimeSummary ? '<div class="ts-day-sum">시황: ' + esc(d.regimeSummary) + '</div>' : '') +
+      '<div class="ts-day-due">채점 예정일 — 5거래일 ' + esc(due['5'] || '—') + ' · 10거래일 ' + esc(due['10'] || '—') + ' · 20거래일 ' + esc(due['20'] || '—') + (d.intraday ? ' · ⚠️ 장중 스냅샷' : '') + '</div>' +
+      (picks.length ? picks.map(tsPickHtml).join('') : '<div class="ts-pick"><span class="tiny-empty">이날은 프리셋 조건을 통과한 후보가 없었습니다.</span></div>') +
+      '</div>';
+  }
+  function renderTreasure() {
+    const ti = state.data && state.data.treasureIsland;
+    const card = $('#tsCard');
+    if (!card) return;
+    if (!ti) { card.hidden = true; return; }
+    card.hidden = false;
+    const st = ti.status || {};
+    const sum = ti.summary || {};
+    if ($('#tsBadge')) $('#tsBadge').textContent = ti.badge || '2분류 · 50% 기준선 · 기존 3분류 집계 미포함';
+    if ($('#tsLead')) {
+      $('#tsLead').innerHTML = esc(ti.note || '') +
+        '<br>수익률 = h거래일 뒤 종가 ÷ 기록일 종가 − 1 (%) · <b>수익률 &gt; 0 = 상승 적중</b> (2분류 · 무작위 <b>50%</b> 기준선). 기존 3분류(33.3%) 집계와 섞지 않습니다.';
+    }
+    if ($('#tsMedal')) $('#tsMedal').innerHTML = medalBadge('treasureIsland') + '<span class="medal-why">' + esc((medalOf('treasureIsland') || {}).why || '') + '</span>';
+    const stEl = $('#tsStatus');
+    if (stEl) {
+      stEl.className = 'ts-status' + (st.gradedRows ? '' : ' pending');
+      const subBits = [];
+      if (st.snapshotDays) subBits.push('기록 ' + st.snapshotDays + '일 (' + (st.firstDate || '—') + ')');
+      subBits.push('채점 ' + (st.gradedRows || 0) + '행 · 대기 ' + (st.pendingRows || 0) + '행');
+      if (st.firstFiveDue) subBits.push('첫 5거래일 채점 예정일 ' + st.firstFiveDue);
+      stEl.innerHTML = esc(st.headline || '') + '<span class="ts-status-sub">' + esc(subBits.join(' · ')) + '</span>';
+    }
+
+    const groups = [['score', '점수순 TOP 5'], ['rr', '손익비순 TOP 5'], ['all', '전체 (중복 제거)']];
+    $('#tsSummaryBody').innerHTML = groups.map(([k, label]) => {
+      const g = sum[k] || {};
+      return '<tr><td><div class="ts-rowname">' + esc(label) + '</div><div class="ts-rowsub">' + (g.days || 0) + '일 기록 · ' + (g.picks || 0) + '종목</div></td>' +
+        '<td class="c-rate">' + tsRateCell(g.h5) + '</td>' +
+        '<td class="c-rate">' + tsRateCell(g.h10) + '</td>' +
+        '<td class="c-rate">' + tsRateCell(g.h20) + '</td></tr>';
+    }).join('');
+
+    const regs = [['bull', '📈 상승장'], ['pullback', '📉 조정·눌림목'], ['crash', '🚨 공포·급락']];
+    $('#tsRegimeBody').innerHTML = regs.map(([k, fallback]) => {
+      const g = (ti.byRegime || {})[k] || {};
+      const noDays = !g.snapshotDays;
+      const head = '<td><div class="ts-rowname">' + esc(g.label || fallback) + '</div><div class="ts-rowsub">' + (g.snapshotDays || 0) + '일 · ' + (g.picks || 0) + '종목' + (noDays ? ' — 기록 없음' : '') + '</div></td>';
+      if (noDays) return '<tr>' + head + '<td class="c-rate" colspan="3"><span class="tiny-empty">기록 없음</span></td></tr>';
+      return '<tr>' + head +
+        '<td class="c-rate">' + tsRateCell(g.h5) + '</td>' +
+        '<td class="c-rate">' + tsRateCell(g.h10) + '</td>' +
+        '<td class="c-rate">' + tsRateCell(g.h20) + '</td></tr>';
+    }).join('');
+
+    const days = (ti.days || []).slice();
+    const limit = state.tsLimit || 3;
+    if ($('#tsDaysCount')) $('#tsDaysCount').textContent = '기록 ' + days.length + '일 · 최신순';
+    $('#tsDays').innerHTML = days.length ? days.slice(0, limit).map(tsDayHtml).join('') : '<div class="empty">아직 기록된 스냅샷이 없습니다.</div>';
+    const more = $('#tsMore');
+    if (more) {
+      more.hidden = days.length <= limit;
+      more.disabled = days.length <= limit;
+    }
+
+    const pm = ti.priceMeta || {};
+    $('#tsNote').innerHTML = '기준선 50%(동전 던지기) · 수익률 > 0 = 상승 적중, 0% 이하는 미적중 · 5·10·20거래일이 지나지 않은 항목은 가짜 값 없이 “대기”로 둡니다.' +
+      '<br>기록 ' + (st.snapshotDays || 0) + '일 (' + esc(st.firstDate || '—') + ' ~ ' + esc(st.lastDate || '—') + ') · 채점 ' + (st.gradedRows || 0) + '행 · 대기 ' + (st.pendingRows || 0) + '행' +
+      ' · 시세: ' + esc(ti.priceSource || '—') + ' ' + (pm.live == null ? '—' : pm.live) + '/' + (pm.total == null ? '—' : pm.total) + '종목 라이브' +
+      (pm.cache ? ' · 캐시 ' + pm.cache : '') +
+      (pm.failed ? ' · 실패 ' + pm.failed + (pm.failedKeys && pm.failedKeys.length ? ' (' + esc(pm.failedKeys.join(', ')) + ')' : '') : '') +
+      '<br>추출 기준: 보물섬 🤖 지금 장세 자동 프리셋 · 🏆 TOP 5만 · 보유 종목 제외 스위치 기본 OFF(보유 포함) · 정렬 점수순/손익비순. 중복 종목은 한 번만 채점(list 태그 score/rr/both).';
+  }
+
   /* ---------------- ⑤ context ---------------- */
   function renderContext() {
     const d = state.data;
@@ -699,12 +839,12 @@
   function renderRules() {
     const d = state.data;
     const r = d.rules || {};
-    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV', miniapp: '🧩 미니앱 4종 교차', mediumTerm: '📏 중기 참고(10·20거래일 · 기존 집계 미포함)' };
+    const labels = { derivatives: '📡 파생 레이더 채점', prophet: '🔮 예언자 방향 채점', combos: '🎯 신호 조합', crash: '🛡️ 크래시 위험지수', quant: '📊 퀀트투자', mnav: '🪙 MNAV', miniapp: '🧩 미니앱 4종 교차', mediumTerm: '📏 중기 참고(10·20거래일 · 기존 집계 미포함)', treasureIsland: '🏝️ 보물섬 시황 자동 TOP 5(2분류 · 기존 3분류 집계 미포함)' };
     $('#rulesBox').innerHTML = Object.keys(labels).filter((k) => r[k]).map((k) =>
       '<div class="rule-item"><b>' + labels[k] + '</b> — ' + esc(r[k]) + '</div>'
     ).join('');
 
-    const srcLabels = { derivatives: '파생 레이더 predictions', prophet_history: '예언자 forecast_history', prophet_sectors: '예언자 sectors', crash: 'market-crash-alert data', quant: '퀀트투자 quant_data', radar: '종목 레이더 radar', mnav: 'MNAV data', miniapp: '예언자 miniapp_signals(미니앱 4종)' };
+    const srcLabels = { derivatives: '파생 레이더 predictions', prophet_history: '예언자 forecast_history', prophet_sectors: '예언자 sectors', crash: 'market-crash-alert data', quant: '퀀트투자 quant_data', radar: '종목 레이더 radar', mnav: 'MNAV data', miniapp: '예언자 miniapp_signals(미니앱 4종)', treasure: '🏝️ 보물섬 data(시황 자동 TOP 5)' };
     $('#srcList').innerHTML = (d.sources || []).map((s) => {
       const cls = s.live ? 'ok' : s.ok ? 'warn' : 'neg';
       const stateTxt = s.live ? '라이브' : s.ok ? '로컬 대체' : '실패';
@@ -988,6 +1128,8 @@
     renderSymbols();
     renderMediumTerm();
     renderContext();
+    renderTreasure();
+    renderMedalGuide();
     renderRules();
   }
 
@@ -1062,6 +1204,13 @@
     $('#recentMore').addEventListener('click', () => {
       state.recentLimit += RECENT_PAGE;
       renderRecent();
+    });
+
+    // 🏝️ 보물섬 TOP 5 기록 스냅샷 더 보기
+    const tsMore = $('#tsMore');
+    if (tsMore) tsMore.addEventListener('click', () => {
+      state.tsLimit = (state.tsLimit || 3) + 3;
+      renderTreasure();
     });
 
     // symbol sort

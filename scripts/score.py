@@ -95,6 +95,10 @@ SOURCES = {
         "fallbacks": [SIBLINGS / "prophet" / "public" / "data" / "miniapp_signals.json",
                       SIBLINGS / "prophet" / "data" / "miniapp_signals.json"],
     },
+    "treasure": {
+        "url": "https://tommyoon007.github.io/treasure-island/data/data.json",
+        "fallbacks": [SIBLINGS / "treasure-island" / "data" / "data.json"],
+    },
 }
 
 # 예언자 charts.json — 섹터별 대표 ETF 종가 시계열(현재 primary 기준). 대표 ETF 가 교체된 섹터의
@@ -113,6 +117,7 @@ APP_URLS = {
     "radar": "https://tommyoon007.github.io/stock-radar/",
     "mnav": "https://tommyoon007.github.io/mnav/",
     "miniapp": "https://prophet-383.pages.dev/",
+    "treasure": "https://tommyoon007.github.io/treasure-island/",
 }
 
 MARKET_LABEL = {"us": "미국", "kr": "한국"}
@@ -1505,6 +1510,659 @@ def build_medium_term_section(preds, prices, price_meta):
 
 
 # ---------------------------------------------------------------------------
+# 🏝️ 보물섬 시황 자동 TOP 5 (2분류 실전 추적) — 기존 3분류 집계와 완전 분리
+#   · 입력: treasure-island 라이브 data.json (regime·stocks) + data/treasure_history.json 누적 스냅샷
+#   · 추출: 보물섬 app.js 의 PRESET_DEFS(시황 자동 프리셋) + filtered() + sortList() + TOP 5
+#           (S.master·S.tab·S.assetMode=all·S.near·S.side·S.ex, exclHeld=false, q="", top5=true)와 동일
+#   · 채점: Yahoo Finance 일봉 5·10·20거래일 뒤 종가 ÷ 기록일 종가 − 1 = 수익률(%), 상승(>0) = 적중 (2분류 50%)
+#   · 이 함수의 결과는 baseline·summary·combos·comparison·symbols·mediumTerm 계산에 일절 쓰지 않는다.
+# ---------------------------------------------------------------------------
+TREASURE_HISTORY_PATH = ROOT / "data" / "treasure_history.json"
+TREASURE_PRICE_CACHE_PATH = ROOT / "data" / "treasure_price_cache.json"
+TREASURE_HORIZONS = (5, 10, 20)
+TREASURE_TOP_N = 5
+TREASURE_MAS = ["150일", "300일", "150주", "300주"]
+TREASURE_EX_KEYS = ["s2", "rvol", "vcp", "cool", "wk", "bb", "div", "obv", "pat"]
+# treasure-island/app.js 의 PRESET_DEFS 와 동일 (보유 종목 제외 스위치 exclHeld 는 프리셋이 건드리지 않음 → 기본값 false=보유 포함)
+TREASURE_PRESETS = {
+    "bull": {"label": "📈 상승장", "master": True, "tab": "imminent", "near": False, "side": None,
+             "ex": {"cool": True}},
+    "pullback": {"label": "📉 조정·눌림목", "master": False, "tab": "imminent", "near": True, "side": "up",
+                 "ex": {"cool": True, "div": True}},
+    "crash": {"label": "🚨 공포·급락", "master": False, "tab": "all", "near": True, "side": "up",
+              "ex": {"cool": True}},
+}
+TREASURE_NOTE = (
+    "🏝️ 보물섬의 🤖 지금 장세 자동 프리셋을 적용한 목록에서 🏆 TOP 5만 · 점수순 / 손익비순 상위 5종목을 "
+    "매일 data_date 기준 1회 기록하고, 5·10·20거래일 뒤 실제 종가로 상승 여부(2분류)와 평균 수익률을 채점합니다. "
+    "기존 3분류(상승·박스·하락, 무작위 33.3%) 집계와는 완전히 분리된 2분류(상승·하락, 무작위 50%) 트랙입니다."
+)
+TREASURE_RULE = (
+    "추출은 treasure-island 라이브 data.json 의 regime.key 로 시황 프리셋(상승장·조정·눌림목·공포·급락)을 자동 적용하고 "
+    "보물섬 app.js 와 같은 필터(거장 엄선 · 크로스 직전/전체 탭 · 150·300 근접 · ▲지지 · 과열 제외 · 상승 다이버전스)와 "
+    "정렬(점수순: 보물점수↓·4박자↓·티커↑ / 손익비순: R:R↓·보물점수↓·티커↑)로 상위 5종목을 고릅니다. "
+    "보유 종목 제외 스위치는 기본값 OFF(보유 포함) 기준이며 검색어는 없습니다. "
+    "중복 종목은 한 번만 채점하고 list 태그(score / rr / both)로 어느 목록에서 뽑혔는지 남깁니다. "
+    "수익률 = h거래일 뒤 종가 ÷ 기록일 종가 − 1 (%), win = 수익률 > 0 (상승). 0% 이하·보합은 적중이 아닙니다. "
+    "아직 h거래일이 지나지 않은 항목은 가짜 값 없이 pending(대기)으로 둡니다. "
+    "집계는 점수순 TOP 5 · 손익비순 TOP 5 · 전체(중복 제거 합집합)와 장세별(bull/pullback/crash)로 나눕니다. "
+    "시세는 미국 Yahoo Finance 일봉 종가입니다."
+)
+
+
+def _treasure_beat(r):
+    return int(r.get("im") or 0) + int(r.get("cr") or 0)
+
+
+def _treasure_master_ok(r):
+    ad = r.get("ad") or []
+    return (r.get("stage") == 2 and r.get("overheat") == 0 and len(ad) > 0
+            and ad[0] is not None and ad[0] >= 15)
+
+
+def _treasure_near_count(r):
+    m = r.get("m") or []
+    n = 0
+    for i in range(4):
+        if i < len(m) and m[i] is not None and abs(float(m[i])) <= 5:
+            n += 1
+    return n
+
+
+def _treasure_side_counts(r):
+    up = dn = 0
+    m = r.get("m") or []
+    for i in range(4):
+        if i < len(m) and m[i] is not None:
+            if m[i] >= 0:
+                up += 1
+            else:
+                dn += 1
+    return up, dn
+
+
+def _treasure_pass(r, preset):
+    """treasure-island app.js filtered() 와 동일한 통과 판정 (검색어 없음 · assetMode=all · exclHeld=false)."""
+    ex = {k: bool((preset.get("ex") or {}).get(k)) for k in TREASURE_EX_KEYS}
+    if preset.get("master") and not _treasure_master_ok(r):
+        return False
+    if preset.get("tab") == "imminent" and _treasure_beat(r) == 0:
+        return False
+    if preset.get("near") and _treasure_near_count(r) == 0:
+        return False
+    side = preset.get("side")
+    if side:
+        up, dn = _treasure_side_counts(r)
+        if side == "up" and not up:
+            return False
+        if side == "dn" and not dn:
+            return False
+    if ex["s2"] and r.get("stage") != 2:
+        return False
+    if ex["rvol"] and not (r.get("rvol") is not None and r.get("rvol") >= 1.5):
+        return False
+    if ex["vcp"] and r.get("vcp") != 1:
+        return False
+    if ex["cool"] and r.get("overheat") == 1:
+        return False
+    if ex["wk"] and not (r.get("wk_bull") is not None and r.get("wk_bull") >= 3):
+        return False
+    if ex["bb"] and r.get("bb_squeeze") != 1:
+        return False
+    if ex["div"] and r.get("bull_div") != 1:
+        return False
+    if ex["obv"] and r.get("obv_acc") != 1:
+        return False
+    if ex["pat"] and not r.get("chart_pat"):
+        return False
+    return True
+
+
+def _treasure_rr_num(r):
+    v = r.get("rr")
+    try:
+        f = float(v) if v is not None else None
+    except (TypeError, ValueError):
+        f = None
+    return f if (f is not None and f > 0 and f == f) else -1.0
+
+
+def _treasure_zero(r):
+    """0 자리 — 150·300 일·주선 중 가장 가까운 이격 (app.js zeroSpot 과 동일, 동률이면 먼저 나온 선)."""
+    m = r.get("m") or []
+    best = None
+    for i in range(4):
+        if i < len(m) and m[i] is not None:
+            v = float(m[i])
+            if best is None or abs(v) < abs(best[1]):
+                best = (i, v)
+    if best is None:
+        return None
+    return {"lb": TREASURE_MAS[best[0]], "v": best[1], "up": best[1] >= 0}
+
+
+def _treasure_regime_key(reg):
+    k = (reg or {}).get("key")
+    if k in TREASURE_PRESETS:
+        return k
+    # app.js classifyRegime 과 같은 규칙으로 보정
+    def fin(v):
+        return isinstance(v, (int, float)) and v == v
+    cs, sh, vx, spy, liq = (reg or {}).get("crash_score"), (reg or {}).get("shadow_score"), (reg or {}).get("vix"), (reg or {}).get("spy_ma150_pct"), (reg or {}).get("liquidity_score")
+    if ((fin(cs) and cs >= 60) or (fin(sh) and sh >= 65) or (fin(vx) and vx >= 28)
+            or (fin(spy) and spy <= -5) or (fin(liq) and liq < 30)):
+        return "crash"
+    if (fin(cs) and cs < 35 and fin(sh) and sh < 50 and fin(vx) and vx < 18
+            and fin(liq) and liq >= 45 and fin(spy) and spy >= 0):
+        return "bull"
+    return "pullback"
+
+
+def _treasure_sort_key_score(r):
+    return (-float(r.get("sc") or 0), -_treasure_beat(r), str(r.get("t") or ""))
+
+
+def _treasure_sort_key_rr(r):
+    return (-_treasure_rr_num(r), -float(r.get("sc") or 0), str(r.get("t") or ""))
+
+
+def extract_treasure_snapshot(doc, recorded_at):
+    """라이브 보물섬 data.json → 그날의 시황 자동 TOP 5 (점수순·손익비순) 스냅샷."""
+    if not isinstance(doc, dict) or not doc.get("stocks") or not isinstance(doc.get("meta"), dict):
+        return None
+    meta = doc.get("meta") or {}
+    regime = doc.get("regime") or {}
+    date = str(meta.get("data_date") or "").strip()
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+        return None
+    key = _treasure_regime_key(regime)
+    preset = TREASURE_PRESETS[key]
+    stocks = [r for r in (doc.get("stocks") or []) if isinstance(r, dict) and r.get("t")]
+    cand = [r for r in stocks if _treasure_pass(r, preset)]
+    by_score = sorted(cand, key=_treasure_sort_key_score)[:TREASURE_TOP_N]
+    by_rr = sorted(cand, key=_treasure_sort_key_rr)[:TREASURE_TOP_N]
+    rank_score = {r["t"]: i + 1 for i, r in enumerate(by_score)}
+    rank_rr = {r["t"]: i + 1 for i, r in enumerate(by_rr)}
+    picks = []
+    seen = set()
+    for r in list(by_score) + list(by_rr):
+        t = r["t"]
+        if t in seen:
+            continue
+        seen.add(t)
+        in_s, in_r = t in rank_score, t in rank_rr
+        picks.append({
+            "t": t, "n": r.get("n"), "s": r.get("s"), "p": r.get("p"),
+            "sc": r.get("sc"), "rr": r.get("rr"), "stage": r.get("stage"),
+            "zero": _treasure_zero(r),
+            "list": "both" if (in_s and in_r) else ("score" if in_s else "rr"),
+            "rankScore": rank_score.get(t), "rankRR": rank_rr.get(t),
+            "r5": None, "r10": None, "r20": None,
+        })
+    return {
+        "date": date,
+        "recordedAt": recorded_at,
+        "regime": key,
+        "regimeLabel": regime.get("label") or preset["label"],
+        "regimeSummary": regime.get("summary"),
+        "regimeAsOf": regime.get("as_of"),
+        "regimeDataDate": regime.get("data_date"),
+        "sourceUpdatedAtKst": meta.get("updated_at_kst"),
+        "intraday": bool(meta.get("intraday")),
+        "candidates": len(cand),
+        "topScore": [r["t"] for r in by_score],
+        "topRR": [r["t"] for r in by_rr],
+        "picks": picks,
+        "due": {"5": us_trading_day_after(date, 5), "10": us_trading_day_after(date, 10),
+                "20": us_trading_day_after(date, 20)},
+    }
+
+
+# ── 미국 증시 휴장일(추정) — 첫 채점 예정일 안내용 ──────────────────────────
+def _nth_weekday(y, m, wd, n):
+    first = dt.date(y, m, 1)
+    off = (wd - first.weekday()) % 7
+    return first + dt.timedelta(days=off + 7 * (n - 1))
+
+
+def _last_weekday(y, m, wd):
+    nxt = dt.date(y + (m == 12), 1 if m == 12 else m + 1, 1)
+    last = nxt - dt.timedelta(days=1)
+    return last - dt.timedelta(days=(last.weekday() - wd) % 7)
+
+
+def _easter(y):
+    a, b, c = y % 19, y // 100, y % 100
+    d, e = b // 4, b % 4
+    f, g = (b + 8) // 25, (b - (b + 8) // 25 + 1) // 3
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 22 * l) // 451
+    month = (h + l - 7 * m + 114) // 31
+    day = ((h + l - 7 * m + 114) % 31) + 1
+    return dt.date(y, month, day)
+
+
+_US_HOLIDAY_CACHE: dict[int, set] = {}
+
+
+def _us_market_holidays(y):
+    if y in _US_HOLIDAY_CACHE:
+        return _US_HOLIDAY_CACHE[y]
+    def obs(d):
+        if d.weekday() == 5:
+            return d - dt.timedelta(days=1)
+        if d.weekday() == 6:
+            return d + dt.timedelta(days=1)
+        return d
+    hs = {obs(dt.date(y, 1, 1)), _nth_weekday(y, 1, 0, 3), _nth_weekday(y, 2, 0, 3),
+          _easter(y) - dt.timedelta(days=2), _last_weekday(y, 5, 0), obs(dt.date(y, 6, 19)),
+          obs(dt.date(y, 7, 4)), _nth_weekday(y, 9, 0, 1), _nth_weekday(y, 11, 3, 4),
+          obs(dt.date(y, 12, 25))}
+    _US_HOLIDAY_CACHE[y] = hs
+    return hs
+
+
+def us_trading_day_after(date_str, h):
+    """date_str 이후 h번째 미국 거래일(주말·NYSE 주요 휴장일 제외 추정)."""
+    try:
+        d = dt.date.fromisoformat(date_str)
+    except Exception:  # noqa: BLE001
+        return None
+    cnt = 0
+    guard = 0
+    while cnt < h and guard < 120:
+        d = d + dt.timedelta(days=1)
+        guard += 1
+        if d.weekday() < 5 and d not in _us_market_holidays(d.year):
+            cnt += 1
+    return d.isoformat() if cnt == h else None
+
+
+def _treasure_graded_count(snap):
+    n = 0
+    for p in (snap or {}).get("picks") or []:
+        for h in TREASURE_HORIZONS:
+            if isinstance(p.get("r%d" % h), dict):
+                n += 1
+    return n
+
+
+def _treasure_hist_from_winrate():
+    """직전 winrate.json의 treasureIsland.days — 매 실행 워크플로가 커밋하는 누적 이력의 원본 사본.
+    (treasure_history.json 이 없거나 오래돼도 data_date 기준 누적이 끊기지 않게 합친다.)"""
+    try:
+        doc = json.loads((ROOT / "data" / "winrate.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return []
+    days = ((doc.get("treasureIsland") or {}).get("days")) if isinstance(doc, dict) else None
+    return [s for s in (days or []) if isinstance(s, dict) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(s.get("date") or ""))]
+
+
+def _load_treasure_history():
+    try:
+        doc = json.loads(TREASURE_HISTORY_PATH.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        doc = {}
+    snaps = doc.get("snapshots") if isinstance(doc, dict) else None
+    file_snaps = [s for s in (snaps or []) if isinstance(s, dict) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(s.get("date") or ""))]
+    by_date = {}
+    for s in _treasure_hist_from_winrate():
+        by_date[s["date"]] = s
+    for s in file_snaps:
+        prev = by_date.get(s["date"])
+        if prev is None or _treasure_graded_count(s) >= _treasure_graded_count(prev):
+            by_date[s["date"]] = s
+    out = sorted(by_date.values(), key=lambda s: s["date"])
+    return {"version": 1, "snapshots": out}
+
+
+def _load_treasure_price_cache():
+    try:
+        doc = json.loads(TREASURE_PRICE_CACHE_PATH.read_text(encoding="utf-8"))
+        syms = doc.get("symbols")
+        return syms if isinstance(syms, dict) else {}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _merge_rows(a, b):
+    """[[date, close], ...] 두 시계열을 날짜 기준 합집합(뒤에 온 b 우선)."""
+    m = {}
+    for src in (a or [], b or []):
+        for row in src:
+            if isinstance(row, (list, tuple)) and len(row) >= 2:
+                m[str(row[0])] = row[1]
+    return _clean_rows([[d, m[d]] for d in sorted(m)])
+
+
+def load_treasure_prices(tickers, cache):
+    """top 5 종목들의 Yahoo 일봉 종가 — 라이브 우선, 실패 시 캐시 폴백, 합친 시계열을 캐시에 누적."""
+    prices, meta = {}, {"total": len(tickers), "live": 0, "cache": 0, "failed": 0, "failedKeys": [], "cacheDoc": {}}
+    for idx, t in enumerate(sorted(tickers)):
+        cached = cache.get(t) if isinstance(cache.get(t), dict) else None
+        cached_rows = _clean_rows((cached or {}).get("rows"))
+        live_rows = []
+        try:
+            live_rows = fetch_yahoo_daily(t)
+        except Exception:  # noqa: BLE001
+            live_rows = []
+        merged = _merge_rows(cached_rows, live_rows)
+        if live_rows and (not cached_rows or live_rows[-1][0] >= cached_rows[-1][0]):
+            source = "live" if live_rows[-1][0] >= (cached_rows[-1][0] if cached_rows else "") else "cache"
+        elif cached_rows:
+            source = "cache"
+        else:
+            source = None
+        if merged and source:
+            prices[t] = merged
+            meta[source] += 1
+            meta["cacheDoc"][t] = {"source": "yahoo", "rows": merged}
+        else:
+            meta["failed"] += 1
+            meta["failedKeys"].append(t)
+        if idx < len(tickers) - 1:
+            time.sleep(0.15)  # 공개 시세 서버 예의 — 순차·간격 요청
+    return prices, meta
+
+
+def _treasure_grade_pick(pick, rows):
+    """기록일(date) 이후 h번째 거래일 종가로 5·10·20거래일 수익률·승패를 채운다 (모자라면 None=pending)."""
+    date = pick.get("_date")
+    try:
+        entry = float(pick.get("p"))
+    except (TypeError, ValueError):
+        entry = None
+    after = []
+    if entry and entry > 0:
+        for d, c in rows or []:
+            if d > date:
+                after.append((d, float(c)))
+    for h in TREASURE_HORIZONS:
+        v = None
+        if entry and entry > 0 and len(after) >= h:
+            gd, gc = after[h - 1]
+            ret = round((gc / entry - 1.0) * 100.0, 2)
+            v = {"ret": ret, "win": ret > 0, "close": round(gc, 2), "date": gd}
+        pick["r%d" % h] = v
+
+
+def _treasure_stat_block(picks, h):
+    vals = [p.get("r%d" % h) for p in picks]
+    graded = [v for v in vals if isinstance(v, dict)]
+    n = len(graded)
+    wins = sum(1 for v in graded if v.get("win"))
+    rets = [float(v.get("ret")) for v in graded if v.get("ret") is not None]
+    return {"n": n, "wins": wins, "losses": n - wins, "pct": pct_of(wins, n),
+            "avgRet": r(sum(rets) / len(rets), 2) if rets else None, "pending": len(vals) - n}
+
+
+def _treasure_group_block(days, pred):
+    picks_all, used_days = [], 0
+    for d in days:
+        ps = [p for p in (d.get("picks") or []) if pred(p)]
+        if ps:
+            used_days += 1
+        picks_all.extend(ps)
+    block = {"days": used_days, "picks": len(picks_all)}
+    tot_n = tot_w = 0
+    for h in TREASURE_HORIZONS:
+        sb = _treasure_stat_block(picks_all, h)
+        block["h%d" % h] = sb
+        tot_n += sb["n"]
+        tot_w += sb["wins"]
+    rets = [v["ret"] for p in picks_all for h in TREASURE_HORIZONS
+            if isinstance(p.get("r%d" % h), dict) for v in [p["r%d" % h]]]
+    block["pooled"] = {"n": tot_n, "wins": tot_w, "pct": pct_of(tot_w, tot_n),
+                       "avgRet": r(sum(rets) / len(rets), 2) if rets else None,
+                       "pending": sum(block["h%d" % h]["pending"] for h in TREASURE_HORIZONS)}
+    return block
+
+
+def build_treasure_island_section(treasure_doc, hist, recorded_at):
+    """보물섬 스냅샷 누적 + 5·10·20거래일 실제 채점 → treasureIsland 블록과 갱신된 이력/캐시."""
+    snaps = [json.loads(json.dumps(s)) for s in (hist.get("snapshots") or [])]
+    new_snap = extract_treasure_snapshot(treasure_doc, recorded_at)
+    if new_snap:
+        prev = next((s for s in snaps if s.get("date") == new_snap["date"]), None)
+        if prev:
+            # 같은 data_date 재수집 → 최신 추출로 교체(첫 기록 시각은 보존)
+            keep_rec = prev.get("recordedAt") or new_snap["recordedAt"]
+            snaps = [s for s in snaps if s.get("date") != new_snap["date"]]
+            new_snap["recordedAt"] = keep_rec
+            new_snap["updatedAt"] = recorded_at
+        snaps.append(new_snap)
+        snaps.sort(key=lambda s: s["date"])
+
+    tickers = sorted({p.get("t") for s in snaps for p in (s.get("picks") or []) if p.get("t")})
+    cache = _load_treasure_price_cache()
+    prices, price_meta = load_treasure_prices(tickers, cache)
+
+    # 채점 (원본 이력에는 _date 같은 임시 키를 남기지 않는다)
+    for s in snaps:
+        for p in s.get("picks") or []:
+            p["_date"] = s.get("date")
+            _treasure_grade_pick(p, prices.get(p.get("t")))
+            p.pop("_date", None)
+
+    def pred_score(p):
+        return p.get("list") in ("score", "both")
+
+    def pred_rr(p):
+        return p.get("list") in ("rr", "both")
+
+    def pred_all(p):
+        return True
+
+    summary = {
+        "score": _treasure_group_block(snaps, pred_score),
+        "rr": _treasure_group_block(snaps, pred_rr),
+        "all": _treasure_group_block(snaps, pred_all),
+    }
+    by_regime = {}
+    for k in ("bull", "pullback", "crash"):
+        rdays = [s for s in snaps if s.get("regime") == k]
+        blk = _treasure_group_block(rdays, pred_all)
+        blk["label"] = TREASURE_PRESETS[k]["label"]
+        blk["snapshotDays"] = len(rdays)
+        by_regime[k] = blk
+
+    all_blk = summary["all"]
+    graded_rows = all_blk["pooled"]["n"]
+    pending_rows = all_blk["pooled"]["pending"]
+    last = snaps[-1] if snaps else None
+    first_due = (snaps[0].get("due") or {}).get("5") if snaps else None
+    today_picks = len(last.get("picks") or []) if last else 0
+    if not snaps:
+        headline = "아직 보물섬 스냅샷이 없습니다."
+    elif graded_rows == 0:
+        headline = ("표본 축적 시작 (오늘 기록 %d종목 · 첫 5거래일 채점 예정일 %s)"
+                    % (today_picks, first_due or "—"))
+    else:
+        headline = ("실전 채점 진행 중 — 기록 %d일 · 채점 %d행 · 대기 %d행"
+                    % (len(snaps), graded_rows, pending_rows))
+
+    section = {
+        "title": "🏝️ 보물섬 시황 자동 TOP 5 (2분류 실전 추적)",
+        "badge": "2분류 · 50% 기준선 · 기존 3분류 집계 미포함",
+        "referenceOnly": True,
+        "includedInMain": False,
+        "category": "binary",
+        "baselinePct": 50.0,
+        "horizons": list(TREASURE_HORIZONS),
+        "topN": TREASURE_TOP_N,
+        "note": TREASURE_NOTE,
+        "rule": TREASURE_RULE,
+        "method": {
+            "source": "https://tommyoon007.github.io/treasure-island/data/data.json",
+            "appUrl": APP_URLS["treasure"],
+            "preset": {k: {"label": v["label"], "master": v["master"], "tab": v["tab"], "near": v["near"],
+                           "side": v["side"], "ex": sorted([x for x in v["ex"] if v["ex"].get(x)])}
+                       for k, v in TREASURE_PRESETS.items()},
+            "exclHeld": False,
+            "sort": {"score": "보물점수↓ · 4박자(직전+돌파)↓ · 티커↑", "rr": "R:R↓(누락·0 이하 맨 뒤) · 보물점수↓ · 티커↑"},
+            "extraction": "보물섬 app.js PRESET_DEFS·filtered()·sortList()·TOP 5 와 동일 로직 포트",
+            "entry": "기록일 종가(data.json p)",
+            "forward": "기록일 이후 h번째 미국 거래일 종가",
+            "winRule": "수익률 > 0 (상승) = 적중, 0 이하 = 미적중 (2분류)",
+        },
+        "status": {
+            "started": bool(snaps), "snapshotDays": len(snaps),
+            "firstDate": snaps[0]["date"] if snaps else None,
+            "lastDate": last["date"] if last else None,
+            "lastRegime": last.get("regime") if last else None,
+            "lastRegimeLabel": last.get("regimeLabel") if last else None,
+            "lastRegimeSummary": last.get("regimeSummary") if last else None,
+            "lastSourceUpdatedAtKst": last.get("sourceUpdatedAtKst") if last else None,
+            "todayPicks": today_picks,
+            "firstFiveDue": first_due,
+            "gradedRows": graded_rows, "pendingRows": pending_rows,
+            "headline": headline,
+        },
+        "summary": summary,
+        "byRegime": by_regime,
+        "days": sorted(snaps, key=lambda s: s["date"], reverse=True),
+        "priceSource": "미국 Yahoo Finance 일봉 종가",
+        "priceMeta": {"total": price_meta["total"], "live": price_meta["live"], "cache": price_meta["cache"],
+                      "failed": price_meta["failed"], "failedKeys": price_meta["failedKeys"]},
+    }
+    hist_out = {"version": 1, "updatedAt": recorded_at,
+                "note": "🏝️ 보물섬 시황 자동 TOP 5 일일 스냅샷 누적 — data_date 기준 중복 없이 1행 (기록일 종가·보물점수·R:R·0 자리·stage·list 태그). 누적 원본은 data/winrate.json 의 treasureIsland.days 이고, 이 파일은 그 사본이다(다음 실행 때 둘을 합쳐 읽는다).",
+                "snapshots": snaps}
+    cache_doc = {"version": 1, "updatedAt": recorded_at,
+                 "note": "🏝️ 보물섬 시황 자동 TOP 5 채점용 Yahoo Finance 일봉 종가 캐시(공개 시세)",
+                 "symbols": price_meta["cacheDoc"]}
+    return section, hist_out, cache_doc, price_meta
+
+
+# ---------------------------------------------------------------------------
+# 🥇🥈🥉 신뢰도 메달 — 실제 표본·적중률 기준을 통과했을 때만 부여 (부풀리기 금지)
+#   · 공통 최소 표본 n ≥ 100 (미만은 ⏳ 표본 축적 중)
+#   · 3분류 (상승·횡보·하락, 무작위 33.3%): 금 ≥45% & Brier ≤0.60 · 은 ≥42% & ≤0.64 · 동 ≥38% & ≤0.66
+#   · 2분류 (오름·내림, 무작위 50%): 금 ≥56% · 은 ≥53% · 동 ≥51%
+#   · Brier 는 확률 예측이 있는 앱만 확인 가능 — 없으면 Brier 기준을 확인할 수 없어 보류(hold)
+# ---------------------------------------------------------------------------
+MEDAL_MIN_SAMPLE = 100
+MEDAL_3CLASS = (("gold", 45.0, 0.60), ("silver", 42.0, 0.64), ("bronze", 38.0, 0.66))
+MEDAL_2CLASS = (("gold", 56.0), ("silver", 53.0), ("bronze", 51.0))
+MEDAL_EMOJI = {"gold": "🥇", "silver": "🥈", "bronze": "🥉"}
+MEDAL_KO = {"gold": "금", "silver": "은", "bronze": "동"}
+MEDAL_LABEL = {"accumulating": "⏳ 표본 축적 중", "below": "메달 미달", "hold": "메달 보류", "na": "채점 대상 아님"}
+MEDAL_GUIDE = (
+    "🥇🥈🥉 신뢰도 메달 기준 — 공통 표본 n≥100 (미만은 ⏳ 표본 축적 중) · "
+    "3분류(33.3%): 🥇 적중률≥45% & Brier≤0.60 · 🥈 ≥42% & ≤0.64 · 🥉 ≥38% & ≤0.66 · "
+    "2분류(50%): 🥇 승률≥56% · 🥈 ≥53% · 🥉 ≥51% · 기준 미달 시 메달 없음"
+)
+MEDAL_GUIDE_SUB = (
+    "3분류 = 파생 레이더 3·5거래일 합산(예언자는 확률 예측이 없어 Brier 확인 불가 → 보류) · "
+    "2분류 = 🏝️ 보물섬 전체(중복 제거) 5·10·20거래일 합산 · 퀀트·종목 레이더·MNAV·미니앱 신호는 예측 채점 이력이 없어 대상 아님"
+)
+
+
+def _medal_3class(n, pct, brier):
+    if not n or n < MEDAL_MIN_SAMPLE:
+        return "accumulating"
+    if pct is None:
+        return "hold"
+    if brier is None:
+        # Brier 없는 앱: 적중률만으로 최저 기준(동 38%)에도 못 미치면 미달, 그 외에는 Brier 기준을 확인할 수 없어 보류
+        return "below" if pct < MEDAL_3CLASS[-1][1] else "hold"
+    for grade, pmin, bmax in MEDAL_3CLASS:
+        if pct >= pmin and brier <= bmax:
+            return grade
+    return "below"
+
+
+def _medal_2class(n, pct):
+    if not n or n < MEDAL_MIN_SAMPLE:
+        return "accumulating"
+    if pct is None:
+        return "hold"
+    for grade, pmin in MEDAL_2CLASS:
+        if pct >= pmin:
+            return grade
+    return "below"
+
+
+def _medal_entry(key, name, kind, grade, n, pct, brier, why, parts=None):
+    awarded = grade in MEDAL_EMOJI
+    status = "awarded" if awarded else grade
+    if awarded:
+        label = MEDAL_EMOJI[grade] + " " + MEDAL_KO[grade]
+        title = ("%s %s — %s · 적중률 %s%% · Brier %s · n %s" % (
+            MEDAL_EMOJI[grade], MEDAL_KO[grade], "2분류" if kind == "2class" else "3분류",
+            "—" if pct is None else pct, "—" if brier is None else brier, n))
+    else:
+        label = MEDAL_LABEL.get(grade, grade)
+        title = label + (" — " + why if why else "")
+    return {"key": key, "name": name, "kind": kind, "medal": grade, "status": status,
+            "emoji": MEDAL_EMOJI.get(grade), "grade": MEDAL_KO.get(grade), "label": label,
+            "title": title, "why": why, "n": n, "pct": pct, "meanBrier": brier, "parts": parts}
+
+
+def build_medals(deriv_section, prophet_section, treasure_section):
+    apps = {}
+    # 📡 파생 레더 — 3분류, 확률·Brier 제공 (앱 대표 = 3·5거래일 합산 pooled)
+    dp = deriv_section.get("pooled") or {}
+    dn, dpct, dbrier = dp.get("n") or 0, dp.get("pct"), dp.get("meanBrier")
+    dgrade = _medal_3class(dn, dpct, dbrier)
+    dparts = {}
+    for hk in ("h3", "h5", "pooled"):
+        st = deriv_section.get(hk) or {}
+        g = _medal_3class(st.get("n") or 0, st.get("pct"), st.get("meanBrier"))
+        dparts[hk] = {"medal": g, "n": st.get("n") or 0, "pct": st.get("pct"), "meanBrier": st.get("meanBrier")}
+    if dn < MEDAL_MIN_SAMPLE:
+        dwhy = "채점 %d건 — 최소 표본 %d건 미만 (표본 축적 중)" % (dn, MEDAL_MIN_SAMPLE)
+    else:
+        dwhy = "3·5거래일 합산 %s%% · Brier %s · n %s" % (dpct, dbrier, f"{dn:,}")
+    apps["derivatives"] = _medal_entry("derivatives", "📡 파생 레이더", "3class", dgrade, dn, dpct, dbrier, dwhy, dparts)
+
+    # 🔮 예언자 — 3분류 방향 적중률만 제공 (확률·Brier 없음 → Brier 기준 확인 불가 시 보류)
+    pn, ppct = prophet_section.get("graded") or 0, prophet_section.get("pct")
+    pgrade = _medal_3class(pn, ppct, None)
+    if pn < MEDAL_MIN_SAMPLE:
+        pwhy = "채점 %d건 — 최소 표본 %d건 미만 (표본 축적 중)" % (pn, MEDAL_MIN_SAMPLE)
+    elif pgrade == "hold":
+        pwhy = "방향 적중률 %s%% · n %s — 확률 예측이 없어 Brier 기준(≤0.60)을 확인할 수 없어 보류" % (ppct, f"{pn:,}")
+    else:
+        pwhy = "방향 적중률 %s%% · n %s — 최저 기준(동 38%%) 미만" % (ppct, f"{pn:,}")
+    apps["prophet"] = _medal_entry("prophet", "🔮 예언자", "3class", pgrade, pn, ppct, None, pwhy)
+
+    # 나머지 출처 — 적중률 채점 이력 없음
+    for key, name, reason in (
+        ("crash", "🛡️ 크래시 레이더", "위험지수(0~100) 조기경보 지표 — 적중률 채점 이력 없음"),
+        ("quant", "📊 퀀트투자", "예측 이력 없음 — 현재 선행 TOP 컨텍스트만 표시"),
+        ("radar", "📈 종목 레이더", "예측 이력 없음 — 이평선 위치 컨텍스트만 표시"),
+        ("mnav", "🪙 MNAV", "예측 이력 없음 — BTC·MSTR 지표 컨텍스트만 표시"),
+        ("miniapp", "🧩 미니앱 4종 신호", "예측 이력 없음 — 교차 신호 입력으로만 사용"),
+    ):
+        apps[key] = _medal_entry(key, name, "na", "na", 0, None, None, reason)
+
+    # 🏝️ 보물섬 — 2분류 (전체 중복 제거 · 5·10·20거래일 합산)
+    tall = ((treasure_section.get("summary") or {}).get("all") or {})
+    tpool = tall.get("pooled") or {}
+    tn, tpct = tpool.get("n") or 0, tpool.get("pct")
+    tgrade = _medal_2class(tn, tpct)
+    tparts = {}
+    for hk in ("h5", "h10", "h20"):
+        st = tall.get(hk) or {}
+        tparts[hk] = {"medal": _medal_2class(st.get("n") or 0, st.get("pct")), "n": st.get("n") or 0,
+                      "pct": st.get("pct"), "avgRet": st.get("avgRet")}
+    if tn < MEDAL_MIN_SAMPLE:
+        twhy = "채점 %d행 / 최소 표본 %d행 · 대기 %d행 — 첫 5거래일 채점 예정일 %s" % (
+            tn, MEDAL_MIN_SAMPLE, tpool.get("pending") or 0, (treasure_section.get("status") or {}).get("firstFiveDue") or "—")
+    else:
+        twhy = "전체(중복 제거) 5·10·20거래일 합산 승률 %s%% · n %s" % (tpct, f"{tn:,}")
+    apps["treasureIsland"] = _medal_entry("treasureIsland", "🏝️ 보물섬 시황 자동 TOP 5", "2class", tgrade, tn, tpct, None, twhy, tparts)
+
+    return {"minSample": MEDAL_MIN_SAMPLE,
+            "criteria": {"3class": [{"grade": g, "pctMin": p, "brierMax": b} for g, p, b in MEDAL_3CLASS],
+                         "2class": [{"grade": g, "pctMin": p} for g, p in MEDAL_2CLASS]},
+            "guide": MEDAL_GUIDE, "guideSub": MEDAL_GUIDE_SUB, "apps": apps}
+
+
+# ---------------------------------------------------------------------------
 # 메인
 # ---------------------------------------------------------------------------
 def main():
@@ -1529,6 +2187,7 @@ def main():
     radar_doc = fetched.get("radar") or {}
     mnav_doc = fetched.get("mnav") or {}
     miniapp_doc = fetched.get("miniapp") or {}
+    treasure_doc = fetched.get("treasure") or {}
 
     crash_section, crash_by_date, band_by_date = build_crash_section(crash_doc, sectors_doc)
     charts_doc = fetch_prophet_charts()
@@ -1565,6 +2224,11 @@ def main():
     mnav_section = build_mnav_section(mnav_doc, history_doc)
 
     generated_at = dt.datetime.now(KST)
+    # 🏝️ 보물섬 시황 자동 TOP 5 (2분류 실전 추적) — 기존 3분류 집계와 완전 분리
+    treasure_hist = _load_treasure_history()
+    treasure_section, treasure_hist_out, treasure_cache_doc, treasure_price_meta = build_treasure_island_section(
+        treasure_doc, treasure_hist, generated_at.isoformat(timespec="seconds"))
+    medals = build_medals(deriv_section, prophet_section, treasure_section)
     payload = {
         "version": 1,
         "app": "🏆 승률표",
@@ -1596,6 +2260,8 @@ def main():
         "recent": recent,
         "symbols": symbols,
         "mediumTerm": medium_term,
+        "treasureIsland": treasure_section,
+        "medals": medals,
         "sources": source_meta,
         "rules": {
             "derivatives": deriv_section["scoringRule"],
@@ -1606,6 +2272,7 @@ def main():
             "mnav": mnav_section["note"],
             "miniapp": miniapp_section["note"],
             "mediumTerm": MEDIUM_RULE,
+            "treasureIsland": TREASURE_RULE,
         },
     }
 
@@ -1628,6 +2295,11 @@ def main():
           f"시세 {mt_price_meta['live']}라이브/{mt_price_meta['cache']}캐시/{mt_price_meta['failed']}실패")
     mip = miniapp_section
     print(f"미니앱 4종: {mip['briefDetail']} · 추적 {mip['historyDates']}")
+    ts = treasure_section["status"]
+    print(f"보물섬 TOP 5(2분류 · 기존 집계 미포함): {ts['headline']} · 기록일 {ts['firstDate']}~{ts['lastDate']} · "
+          f"전체 채점 {treasure_section['summary']['all']['pooled']['n']}행 · 시세 {treasure_price_meta['live']}라이브/{treasure_price_meta['cache']}캐시/{treasure_price_meta['failed']}실패")
+    for k, m in medals["apps"].items():
+        print(f"  메달 {m['name']}: {m['label']} — {m['why']}")
     if daily_trend:
         lt = daily_trend[-1]
         print(f"승률 추이: {len(daily_trend)}일 · 최신 {lt['date']} 일별 {lt['dailyWinRate']}% ({lt['hitCount']}/{lt['scoredCount']}) · 누적 {lt['cumulativeWinRate']}% ({lt['cumulativeHits']}/{lt['cumulativeCount']})")
@@ -1652,6 +2324,12 @@ def main():
     MEDIUM_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
     MEDIUM_CACHE_PATH.write_text(json.dumps(cache_doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
     print("wrote", MEDIUM_CACHE_PATH)
+    # 🏝️ 보물섬 TOP 5 누적 이력 · 채점 시세 캐시
+    TREASURE_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    TREASURE_HISTORY_PATH.write_text(json.dumps(treasure_hist_out, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    print("wrote", TREASURE_HISTORY_PATH)
+    TREASURE_PRICE_CACHE_PATH.write_text(json.dumps(treasure_cache_doc, ensure_ascii=False, separators=(",", ":")) + "\n", encoding="utf-8")
+    print("wrote", TREASURE_PRICE_CACHE_PATH)
 
 
 def _iso_key(v):
