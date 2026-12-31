@@ -1524,14 +1524,16 @@ TREASURE_TOP_N = 5
 TREASURE_MAS = ["150일", "300일", "150주", "300주"]
 TREASURE_EX_KEYS = ["s2", "rvol", "vcp", "cool", "wk", "bb", "div", "obv", "pat"]
 # treasure-island/app.js 의 PRESET_DEFS 와 동일 (보유 종목 제외 스위치 exclHeld 는 프리셋이 건드리지 않음 → 기본값 false=보유 포함)
+# v14 (2026-12-31): 눌림목 상승 다이버전스(div) 필수 해제 · 거장 엄선 Stage 2 요건 제외(비과열 + ADX≥15)
 TREASURE_PRESETS = {
     "bull": {"label": "📈 상승장", "master": True, "tab": "imminent", "near": False, "side": None,
              "ex": {"cool": True}},
     "pullback": {"label": "📉 조정·눌림목", "master": False, "tab": "imminent", "near": True, "side": "up",
-                 "ex": {"cool": True, "div": True}},
+                 "ex": {"cool": True}},
     "crash": {"label": "🚨 공포·급락", "master": False, "tab": "all", "near": True, "side": "up",
               "ex": {"cool": True}},
 }
+TREASURE_LOGIC_VERSION = "v14"
 TREASURE_NOTE = (
     "🏝️ 보물섬의 🤖 지금 장세 자동 프리셋을 적용한 목록에서 🏆 TOP 5만 · 점수순 / 손익비순 상위 5종목을 "
     "매일 data_date 기준 1회 기록하고, 5·10·20거래일 뒤 실제 종가로 상승 여부(2분류)와 평균 수익률을 채점합니다. "
@@ -1539,7 +1541,7 @@ TREASURE_NOTE = (
 )
 TREASURE_RULE = (
     "추출은 treasure-island 라이브 data.json 의 regime.key 로 시황 프리셋(상승장·조정·눌림목·공포·급락)을 자동 적용하고 "
-    "보물섬 app.js 와 같은 필터(거장 엄선 · 크로스 직전/전체 탭 · 150·300 근접 · ▲지지 · 과열 제외 · 상승 다이버전스)와 "
+    "보물섬 app.js(v14) 와 같은 필터(거장 엄선 = 비과열+ADX≥15 · 크로스 직전/전체 탭 · 150·300 근접 · ▲지지 · 과열 제외)와 "
     "정렬(점수순: 보물점수↓·4박자↓·티커↑ / 손익비순: R:R↓·보물점수↓·티커↑)로 상위 5종목을 고릅니다. "
     "보유 종목 제외 스위치는 기본값 OFF(보유 포함) 기준이며 검색어는 없습니다. "
     "중복 종목은 한 번만 채점하고 list 태그(score / rr / both)로 어느 목록에서 뽑혔는지 남깁니다. "
@@ -1555,9 +1557,9 @@ def _treasure_beat(r):
 
 
 def _treasure_master_ok(r):
+    """거장 엄선 (treasure-island v14): 비과열 + ADX ≥ 15 — Stage 2 요건은 v14에서 제외."""
     ad = r.get("ad") or []
-    return (r.get("stage") == 2 and r.get("overheat") == 0 and len(ad) > 0
-            and ad[0] is not None and ad[0] >= 15)
+    return r.get("overheat") == 0 and len(ad) > 0 and ad[0] is not None and ad[0] >= 15
 
 
 def _treasure_near_count(r):
@@ -1709,6 +1711,7 @@ def extract_treasure_snapshot(doc, recorded_at):
         "regimeDataDate": regime.get("data_date"),
         "sourceUpdatedAtKst": meta.get("updated_at_kst"),
         "intraday": bool(meta.get("intraday")),
+        "extractor": "treasure-island app.js " + TREASURE_LOGIC_VERSION + " (PRESET_DEFS·filtered·sortList·TOP 5 포트)",
         "candidates": len(cand),
         "topScore": [r["t"] for r in by_score],
         "topRR": [r["t"] for r in by_rr],
@@ -2002,7 +2005,7 @@ def build_treasure_island_section(treasure_doc, hist, recorded_at):
                        for k, v in TREASURE_PRESETS.items()},
             "exclHeld": False,
             "sort": {"score": "보물점수↓ · 4박자(직전+돌파)↓ · 티커↑", "rr": "R:R↓(누락·0 이하 맨 뒤) · 보물점수↓ · 티커↑"},
-            "extraction": "보물섬 app.js PRESET_DEFS·filtered()·sortList()·TOP 5 와 동일 로직 포트",
+            "extraction": "보물섬 v14 app.js PRESET_DEFS·filtered()·sortList()·TOP 5 와 동일 로직 포트 (v14: 거장 엄선 Stage 2 요건 제외 · 눌림목 상승 다이버전스 필수 해제)",
             "entry": "기록일 종가(data.json p)",
             "forward": "기록일 이후 h번째 미국 거래일 종가",
             "winRule": "수익률 > 0 (상승) = 적중, 0 이하 = 미적중 (2분류)",
