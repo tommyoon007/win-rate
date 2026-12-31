@@ -1803,6 +1803,12 @@ def _treasure_hist_from_winrate():
     return [s for s in (days or []) if isinstance(s, dict) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(s.get("date") or ""))]
 
 
+def _treasure_freshness(snap):
+    """같은 날짜 스냅샷이 두 곳(이력 파일·winrate.json)에 있을 때 어느 쪽이 더 최신인지.
+    채점 행이 더 많은 쪽, 같으면 updatedAt/recordedAt 이 더 늦은 쪽."""
+    return (_treasure_graded_count(snap), str((snap or {}).get("updatedAt") or (snap or {}).get("recordedAt") or ""))
+
+
 def _load_treasure_history():
     try:
         doc = json.loads(TREASURE_HISTORY_PATH.read_text(encoding="utf-8"))
@@ -1815,7 +1821,7 @@ def _load_treasure_history():
         by_date[s["date"]] = s
     for s in file_snaps:
         prev = by_date.get(s["date"])
-        if prev is None or _treasure_graded_count(s) >= _treasure_graded_count(prev):
+        if prev is None or _treasure_freshness(s) >= _treasure_freshness(prev):
             by_date[s["date"]] = s
     out = sorted(by_date.values(), key=lambda s: s["date"])
     return {"version": 1, "snapshots": out}
