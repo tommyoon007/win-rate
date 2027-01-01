@@ -283,6 +283,59 @@ def pooled_block(rows):
             "meanBrier": r(sum(briers) / len(briers), 4) if briers else None}
 
 
+# ---------------------------------------------------------------------------
+# 3분류 기저율 기준선 (2027-01-01 알파팀 2단계 G3)
+#   "항상 박스"만 찍는 예측의 적중률과, 이 표본의 결과 빈도(기저율)를 확률로 쓰는 고정 예측의 Brier 를
+#   모델 옆에 나란히 둔다. 모델 Brier 가 이 기준선보다 낮지 않으면 확률 예측의 우위가 없다는 뜻이다.
+# ---------------------------------------------------------------------------
+RESULT_KEYS_3CLASS = ("bull", "box", "bear")
+
+
+def _scored_results(rows, h=None):
+    out = []
+    horizons = [h] if h is not None else list(HORIZONS)
+    for p in rows:
+        for hh in horizons:
+            s = (p.get("scores") or {}).get(str(hh))
+            if s and s.get("result") in RESULT_KEYS_3CLASS:
+                out.append(s.get("result"))
+    return out
+
+
+def always_box_baseline(rows, h=None):
+    """기저율 기준선 — alwaysBoxPct(항상 박스 적중률) · baseRate(결과 빈도) · baseRateBrier · alwaysBoxBrier."""
+    results = _scored_results(rows, h)
+    n = len(results)
+    if not n:
+        return {"n": 0, "alwaysBoxPct": None, "baseRate": None,
+                "baseRateBrier": None, "alwaysBoxBrier": None}
+    counts = Counter(results)
+    base_rate = {k: round(counts.get(k, 0) / n, 4) for k in RESULT_KEYS_3CLASS}
+    base_brier = 0.0
+    box_brier = 0.0
+    for res in results:
+        base_brier += sum((base_rate[k] - (1.0 if k == res else 0.0)) ** 2 for k in RESULT_KEYS_3CLASS)
+        box_brier += ((0.0 - (1.0 if res == "bull" else 0.0)) ** 2
+                      + (1.0 - (1.0 if res == "box" else 0.0)) ** 2
+                      + (0.0 - (1.0 if res == "bear" else 0.0)) ** 2)
+    return {"n": n, "alwaysBoxPct": pct_of(counts.get("box", 0), n), "baseRate": base_rate,
+            "baseRateBrier": r(base_brier / n, 4), "alwaysBoxBrier": r(box_brier / n, 4),
+            "note": "기저율 = 이 채점 표본의 실제 결과 빈도(표본 내) · 항상 박스 = 박스만 예측 · Brier 낮을수록 좋음"}
+
+
+def skill_vs_baseline(model_stat, baseline):
+    """모델 통계 옆에 기저율 기준선과 차이(BSS·Brier 차이·적중률 차이)를 붙인다."""
+    mb = model_stat.get("meanBrier")
+    bb = baseline.get("baseRateBrier")
+    brier_delta = r(bb - mb, 4) if (mb is not None and bb is not None) else None   # 양수 = 모델이 더 나음
+    bss = r(1.0 - mb / bb, 4) if (mb is not None and bb) else None                 # 양수 = 모델이 기저율보다 나음
+    pct_delta = None
+    if model_stat.get("pct") is not None and baseline.get("alwaysBoxPct") is not None:
+        pct_delta = r(model_stat["pct"] - baseline["alwaysBoxPct"], 1)           # 양수 = 모델 적중률이 항상 박스보다 높음
+    return {"model": model_stat, "alwaysBox": baseline,
+            "brierDelta": brier_delta, "bss": bss, "pctDelta": pct_delta}
+
+
 def pred_top(p):
     probs = {"bull": p.get("bull"), "box": p.get("box"), "bear": p.get("bear")}
     ranked = sorted(probs.items(), key=lambda kv: (kv[1] if kv[1] is not None else -1), reverse=True)
@@ -418,8 +471,34 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
     rows = []
     forecast_count = 0
     direction_counts = {}
+    # 2027-01-01 알파팀 2단계(G-7): 인덱스 records[i+3] 대신 "기록일(data_asof)에서 거래일 3일 뒤"를 날짜로 찾는다.
+    # 같은 data_asof 스냅샷이 여러 번 덮어써지면 가장 나중 recorded_at(정렬상 마지막)을 쓰고,
+    # 3거래일 뒤 스냅샷이 없으면 채점하지 않고 대기로 둔다(없는 날을 다른 날로 대신 채점하지 않음).
+    by_asof = {}
+    for rec in records:
+        d = rec.get("data_asof")
+        if d:
+            by_asof[d] = rec
+    snapshot_dates = sorted(by_asof)
+    chart_dates = {sid: ch.get("dates") for sid, ch in charts.items()
+                   if isinstance(ch, dict) and isinstance(ch.get("dates"), list)}
+    # 미국 매수 거래일 달력: 7일 거래(crypto)와 한국(korea) 차트를 뺀 섹터 차트 날짜 중 가장 긴 것을 기준 달력으로 쓴다.
+    _us_calendars = [ds for sid, ds in chart_dates.items() if sid not in ("crypto", "korea")]
+    ref_calendar = max(_us_calendars, key=len) if _us_calendars else None
+
+    def grading_date_for(sector_id, as_of):
+        """as_of(기록일)에서 3거래일 뒤 날짜. 미국 거래일 기준 달력으로 세고, 그 날짜의 스냅샷이 없으면 None(대기)."""
+        if not as_of:
+            return None
+        if ref_calendar and as_of in ref_calendar:
+            idx = ref_calendar.index(as_of)
+            return ref_calendar[idx + PROPHET_HORIZON] if idx + PROPHET_HORIZON < len(ref_calendar) else None
+        if as_of in snapshot_dates:
+            idx = snapshot_dates.index(as_of)
+            return snapshot_dates[idx + PROPHET_HORIZON] if idx + PROPHET_HORIZON < len(snapshot_dates) else None
+        return None
+
     for i, rec in enumerate(records):
-        later = records[i + PROPHET_HORIZON] if i + PROPHET_HORIZON < len(records) else None
         for sid, cell in (rec.get("sectors") or {}).items():
             if not isinstance(cell, dict):
                 continue
@@ -443,6 +522,7 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
                 "divergenceLabel": ("바닥 매집 의심" if dflag == "accumulation" else "고점 물량 소화 주의" if dflag == "distribution" else None),
                 "note": f"{PROPHET_HORIZON}거래일 뒤 가격이 " + ("±1% 밖이면 상향/하향 적중, 안이면 보합 적중" if d != "보합" else "±1% 안이면 보합 적중"),
             }
+            later = by_asof.get(grading_date_for(sid, rec.get("data_asof")) or "")
             if later:
                 lc = (later.get("sectors") or {}).get(sid) or {}
                 p0, p1 = cell.get("price"), lc.get("price")
@@ -501,6 +581,24 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
     hits = sum(1 for x in graded if x.get("hit"))
     excluded_rebase = [x for x in rows if x["status"] == "excluded"]
     rebased_rows = [x for x in graded if x.get("rebased")]
+    # 2027-01-01 알파팀 2단계(G4): n건이 실제로 몇 개의 고유 스냅샷일에서 나왔는지 — 3거래일 창이 겹쳐 독립 표본이 아니다.
+    graded_asof = sorted({x.get("asOf") for x in graded if x.get("asOf")})
+    graded_dates = sorted({x.get("gradedDate") for x in graded if x.get("gradedDate")})
+    independent_windows = (len(graded_asof) + PROPHET_HORIZON - 1) // PROPHET_HORIZON if graded_asof else 0
+    # 2027-01-01 알파팀 2단계(F3): 예언자 자체 경계(±0.5% · 3개월 기대)와 승률표 채점 경계(±1.0% · 3거래일 실현)가 다르다.
+    # 같은 3거래일 수익률에 예언자 자체 경계 ±0.5%를 적용한 보조 집계를 나란히 둔다(기존 ±1.0% 채점은 그대로 유지).
+    ALT_BOUNDARY_PCT = 0.5
+    alt_graded = [x for x in graded if x.get("retPct") is not None]
+    alt_hits = 0
+    for x in alt_graded:
+        d_ = x.get("top")
+        ret_ = float(x["retPct"])
+        if d_ == "상향":
+            alt_hits += 1 if ret_ >= ALT_BOUNDARY_PCT else 0
+        elif d_ == "하향":
+            alt_hits += 1 if ret_ <= -ALT_BOUNDARY_PCT else 0
+        else:
+            alt_hits += 1 if abs(ret_) < ALT_BOUNDARY_PCT else 0
     sunny = [s for s in sectors if (s.get("weather") or 0) >= 61]
     cloudy = [s for s in sectors if s.get("weather") is not None and s["weather"] <= 40]
 
@@ -534,6 +632,19 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
         "pct": pct_of(hits, len(graded)), "pending": len([x for x in rows if x["status"] == "pending"]),
         "excludedRebase": len(excluded_rebase),
         "rebasedCount": len(rebased_rows),
+        "gradedDays": len(graded_asof),
+        "gradedDatesCount": len(graded_dates),
+        "gradedDayList": graded_asof,
+        "independentWindows": independent_windows,
+        "gradedDaysNote": (f"고유 채점 스냅샷일 {len(graded_asof)}일({graded_asof[0] if graded_asof else '—'}~{graded_asof[-1] if graded_asof else '—'}) · "
+                           f"{PROPHET_HORIZON}거래일 창이 겹쳐 독립 창은 약 {independent_windows}개 · 독립 표본 주의"),
+        "boundaryNote": "예언자 기대(3개월 · ±0.5%) vs 승률표 채점(3거래일 · ±1.0%) — 단기 방향 참고용",
+        "prophetBoundary": {"horizonMonths": 3, "bandPct": 0.5,
+                            "rule": "crash_radar.calibrate_future: expected_3m_pct ≥ +0.5% → 상향, ≤ −0.5% → 하향, 그 사이 → 보합"},
+        "gradingBoundary": {"tradingDays": PROPHET_HORIZON, "bandPct": NEUTRAL_BAND_PCT},
+        "altBoundary": {"bandPct": ALT_BOUNDARY_PCT, "graded": len(alt_graded), "hits": alt_hits,
+                        "pct": pct_of(alt_hits, len(alt_graded)),
+                        "note": "같은 3거래일 수익률에 예언자 자체 경계 ±0.5%를 적용한 보조 적중률 — 공식 채점(±1.0%)은 그대로"},
         "rebaseNote": ("대표 ETF 가 교체된 섹터는 두 스냅샷의 symbol 이 다르면 새 ETF 의 실측 종가 시계열"
                        "(charts.json)로 과거 기준가를 다시 잡아 수익률을 계산하고, 시계열을 구할 수 없으면 "
                        "가짜 수익률로 채점하지 않고 excluded_rebase 로 제외합니다."),
@@ -550,7 +661,7 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
         "sunnySectors": [{"id": s["id"], "name": s["name"], "icon": s["icon"], "weather": s["weather"]} for s in sunny],
         "sectors": sectors,
         "divergence": div_payload,
-        "gradingRule": f"예언자 forecast_history.json 의 일일 스냅샷을 {PROPHET_HORIZON}거래일 뒤 스냅샷과 비교 — 상향은 +{NEUTRAL_BAND_PCT}% 이상, 하향은 −{NEUTRAL_BAND_PCT}% 이하, 보합은 그 안이면 적중. 누적 건수 = 스냅샷 일수 × 15섹터.",
+        "gradingRule": f"예언자 forecast_history.json 의 일일 스냅샷을 {PROPHET_HORIZON}거래일 뒤(기록일 data_asof 기준 거래일 {PROPHET_HORIZON}일 뒤 날짜의 스냅샷)와 비교 — 상향은 +{NEUTRAL_BAND_PCT}% 이상, 하향은 −{NEUTRAL_BAND_PCT}% 이하, 보합은 그 안이면 적중. 누적 건수 = 스냅샷 일수 × {len(sectors)}섹터. ⚠️ 예언자 화면의 상향/하향은 3개월 기대수익률 ±0.5% 기준이고 이 채점은 3거래일 실현 수익률 ±1.0% 기준이라 시간축·경계가 다릅니다(단기 방향 참고용) — 같은 3거래일 수익률에 ±0.5%를 적용한 보조 적중률도 함께 표시합니다. n건은 고유 채점일 {len(graded_asof)}일에서 나와 {PROPHET_HORIZON}거래일 창이 겹칩니다(독립 창 약 {independent_windows}개).",
         "note": ("아직 스냅샷이 1일분뿐이라 방향 채점 표본이 쌓이는 중입니다." if len(records) < PROPHET_HORIZON + 1 else None),
     }
     return payload, rows, weather_by_date, divergence_by_date
@@ -807,6 +918,33 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
     }
 
     graded_preds = sum(1 for p in preds if (p.get("scores") or {}).get("3") or (p.get("scores") or {}).get("5"))
+    # 2027-01-01 알파팀 2단계(G3): 3분류 기저율 기준선 — '항상 박스' 적중률과 기저율 확률 Brier·BSS 를 나란히.
+    skill = {
+        "h3": skill_vs_baseline(overall_h3, always_box_baseline(preds, 3)),
+        "h5": skill_vs_baseline(overall_h5, always_box_baseline(preds, 5)),
+        "pooled": skill_vs_baseline(overall_pooled, always_box_baseline(preds, None)),
+    }
+    # 2027-01-01 알파팀 2단계: 1단계에서 derivatives-radar 가 붙인 기록 출처 구분(seriesSource=marketdata-backfill)과
+    # 같은 기준으로 실측·백필 건수와 성적을 나눠 담는다(overall 합산은 기존 그대로).
+    def _origin_of(p):
+        return "backfill" if str(p.get("seriesSource") or "") == "marketdata-backfill" else "measured"
+
+    by_origin = {}
+    for origin_key, origin_label in (("measured", "실측 스냅샷"), ("backfill", "백필 재구성")):
+        origin_rows = [p for p in preds if _origin_of(p) == origin_key]
+        by_origin[origin_key] = {"label": origin_label, "records": len(origin_rows),
+                                 "h3": stat_block(origin_rows, 3), "h5": stat_block(origin_rows, 5),
+                                 "pooled": pooled_block(origin_rows)}
+    by_origin["note"] = ("실측 = 당시 실행에서 기록한 스냅샷(yahoo·naver 등) · 백필 = 과거 옵션 체인·일봉으로 재구성한 레코드"
+                         "(seriesSource=marketdata-backfill) · 두 그룹 모두 overall 집계에 포함")
+    radar_origin = ((pred_doc.get("scoreboard") or {}).get("byOrigin") or {})
+    if isinstance(radar_origin, dict) and radar_origin:
+        by_origin["radarByOrigin"] = {
+            k: {"allRecords": (radar_origin.get(k) or {}).get("allRecords"),
+                "records": (radar_origin.get(k) or {}).get("records"),
+                "h3": {kk: (radar_origin.get(k) or {}).get("h3", {}).get(kk) for kk in ("n", "hits", "hitRate", "meanBrier")},
+                "h5": {kk: (radar_origin.get(k) or {}).get("h5", {}).get(kk) for kk in ("n", "hits", "hitRate", "meanBrier")}}
+            for k in ("measured", "backfill") if radar_origin.get(k)}
     payload = {
         "key": "derivatives", "name": "파생 레이더", "emoji": "📡", "url": APP_URLS["derivatives"],
         "updatedAt": (pred_doc or {}).get("updatedAt"), "updatedAtKst": to_kst((pred_doc or {}).get("updatedAt")),
@@ -814,9 +952,15 @@ def build_derivatives_section(pred_doc, alias, crash_by_date, band_by_date, weat
         "pendingPredictions": len(preds) - graded_preds,
         "gradedRows": overall_pooled["n"], "pendingRows": len(recent_rows) - overall_pooled["n"],
         "h3": overall_h3, "h5": overall_h5, "pooled": overall_pooled,
+        "horizonNote": "3거래일·5거래일은 같은 예측에서 나와 서로 겹칩니다 — 각각 따로 보고, 합산(pooled)은 참고용입니다.",
+        "skill": skill, "byOrigin": by_origin,
         "byMarket": by_market, "latestSnapshot": latest_snap,
         "horizons": list(HORIZONS),
-        "scoringRule": "예측일 종가 대비 3·5거래일 뒤 종가가 상·하단 경계를 벗어나면 상방/하방, 안이면 박스. 적중 = 화면 표시 최대 확률 시나리오와 실제 결과 일치. Brier = 세 시나리오 확률의 평균제곱오차(낮을수록 좋음, 3분류 균등 추측 기준 0.667).",
+        "scoringRule": ("예측일 종가 대비 3·5거래일 뒤 종가가 상·하단 경계를 벗어나면 상방/하방, 안이면 박스. "
+                        "적중 = 화면 표시 최대 확률 시나리오와 실제 결과 일치. Brier = 세 시나리오 확률의 평균제곱오차(낮을수록 좋음, 3분류 균등 추측 기준 0.667). "
+                        "3거래일·5거래일은 같은 예측에서 나와 서로 겹치므로 각각 따로 집계하고 합산(pooled)은 참고용입니다. "
+                        "기저율 기준선으로 '항상 박스' 적중률과 기저율 확률(이 표본의 결과 빈도) Brier·BSS(Brier skill score = 1 − 모델 Brier ÷ 기저율 Brier)를 나란히 표시합니다. "
+                        "seriesSource=marketdata-backfill(과거 옵션 체인·일봉으로 재구성)과 실측 스냅샷은 byOrigin 으로 나눠 보조 표기합니다."),
     }
     return payload, recent_rows, symbols, preds, overall_h3, overall_h5, overall_pooled
 
@@ -1063,7 +1207,7 @@ def build_comparison(combos, deriv_section, prophet_section, baseline_pooled, gr
 
     p_graded = prophet_section.get("graded") or 0
     sources = [
-        {"key": "derivatives", "emoji": "📡", "name": "파생 레이더", "label": "전체 3·5일 합산",
+        {"key": "derivatives", "emoji": "📡", "name": "파생 레이더", "label": "전체 3·5일 합산(참고)",
          "pct": d_po["pct"], "n": d_po["n"], "hits": d_po["hits"], "sampleOk": d_po["n"] >= MIN_SAMPLE,
          "isBaseline": True,
          "detail": f"3거래일 {d_h3['pct']}% ({d_h3['hits']}/{d_h3['n']}) · 5거래일 {d_h5['pct']}% ({d_h5['hits']}/{d_h5['n']})"},
@@ -2064,7 +2208,8 @@ MEDAL_GUIDE = (
     "2분류(50%): 🥇 승률≥56% · 🥈 ≥53% · 🥉 ≥51% · 기준 미달 시 메달 없음"
 )
 MEDAL_GUIDE_SUB = (
-    "3분류 = 파생 레이더 3·5거래일 합산(예언자는 확률 예측이 없어 Brier 확인 불가 → 보류) · "
+    "3분류 = 파생 레이더 3거래일·5거래일 각각 판정(둘 다 기준 이상일 때 낮은 쪽 등급 · 3·5일 합산 pooled 는 표본이 겹쳐 참고) · "
+    "예언자는 확률 예측이 없어 Brier 확인 불가 → 보류 · "
     "2분류 = 🏝️ 보물섬 전체(중복 제거) 5·10·20거래일 합산 · 퀀트·종목 레이더·MNAV·미니앱 신호는 예측 채점 이력이 없어 대상 아님"
 )
 
@@ -2112,20 +2257,44 @@ def _medal_entry(key, name, kind, grade, n, pct, brier, why, parts=None):
 
 def build_medals(deriv_section, prophet_section, treasure_section):
     apps = {}
-    # 📡 파생 레더 — 3분류, 확률·Brier 제공 (앱 대표 = 3·5거래일 합산 pooled)
-    dp = deriv_section.get("pooled") or {}
-    dn, dpct, dbrier = dp.get("n") or 0, dp.get("pct"), dp.get("meanBrier")
-    dgrade = _medal_3class(dn, dpct, dbrier)
+    # 📡 파생 레이더 — 3분류, 확률·Brier 제공.
+    # 2027-01-01 알파팀 2단계(G-1): 3·5거래일 합산(pooled) 단독 판정을 버리고 3거래일·5거래일을 각각 판정한다.
+    # 두 호라이즌 모두 최소 기준 이상이면 낮은 쪽 등급, 하나라도 미달이면 메달 없음. pooled 는 참고값으로만 남긴다.
+    d3 = deriv_section.get("h3") or {}
+    d5 = deriv_section.get("h5") or {}
+    dgrades = {hk: _medal_3class((deriv_section.get(hk) or {}).get("n") or 0,
+                                 (deriv_section.get(hk) or {}).get("pct"),
+                                 (deriv_section.get(hk) or {}).get("meanBrier"))
+               for hk in ("h3", "h5", "pooled")}
+    _g3_rank = {"gold": 3, "silver": 2, "bronze": 1}
+    dn3, dn5 = d3.get("n") or 0, d5.get("n") or 0
+    if dn3 < MEDAL_MIN_SAMPLE or dn5 < MEDAL_MIN_SAMPLE:
+        dgrade = "accumulating"
+    elif dgrades["h3"] in _g3_rank and dgrades["h5"] in _g3_rank:
+        dgrade = min((dgrades["h3"], dgrades["h5"]), key=lambda g_: _g3_rank[g_])
+    else:
+        dgrade = "below"
+
+    def _medal_word(g_):
+        return MEDAL_EMOJI.get(g_) or MEDAL_LABEL.get(g_, g_)
+
     dparts = {}
     for hk in ("h3", "h5", "pooled"):
         st = deriv_section.get(hk) or {}
-        g = _medal_3class(st.get("n") or 0, st.get("pct"), st.get("meanBrier"))
-        dparts[hk] = {"medal": g, "n": st.get("n") or 0, "pct": st.get("pct"), "meanBrier": st.get("meanBrier")}
-    if dn < MEDAL_MIN_SAMPLE:
-        dwhy = "채점 %d건 — 최소 표본 %d건 미만 (표본 축적 중)" % (dn, MEDAL_MIN_SAMPLE)
+        dparts[hk] = {"medal": dgrades[hk], "n": st.get("n") or 0, "pct": st.get("pct"), "meanBrier": st.get("meanBrier")}
+    dparts["basis"] = "h3·h5 각각 판정 · 둘 다 최소 기준 이상일 때 낮은 쪽 등급 · pooled 는 보조(합산은 표본 겹침)"
+    if dgrade == "accumulating":
+        dwhy = "채점 3거래일 %s건 · 5거래일 %s건 — 최소 표본 %d건 미만 (표본 축적 중)" % (f"{dn3:,}", f"{dn5:,}", MEDAL_MIN_SAMPLE)
     else:
-        dwhy = "3·5거래일 합산 %s%% · Brier %s · n %s" % (dpct, dbrier, f"{dn:,}")
-    apps["derivatives"] = _medal_entry("derivatives", "📡 파생 레이더", "3class", dgrade, dn, dpct, dbrier, dwhy, dparts)
+        dwhy = "3거래일 %s%% · Brier %s (%s) / 5거래일 %s%% · Brier %s (%s) — 두 호라이즌 모두 기준 충족 시에만 메달, 낮은 쪽 등급" % (
+            d3.get("pct"), d3.get("meanBrier"), _medal_word(dgrades["h3"]),
+            d5.get("pct"), d5.get("meanBrier"), _medal_word(dgrades["h5"]))
+    apps["derivatives"] = _medal_entry("derivatives", "📡 파생 레이더", "3class", dgrade, min(dn3, dn5), None, None, dwhy, dparts)
+    if dgrade in MEDAL_EMOJI:
+        apps["derivatives"]["title"] = ("%s %s — 3분류 · 3거래일 %s%% · Brier %s / 5거래일 %s%% · Brier %s (h3·h5 각각, 낮은 쪽 등급)" % (
+            MEDAL_EMOJI[dgrade], MEDAL_KO[dgrade], d3.get("pct"), d3.get("meanBrier"), d5.get("pct"), d5.get("meanBrier")))
+    else:
+        apps["derivatives"]["title"] = apps["derivatives"]["label"] + (" — " + dwhy if dwhy else "")
 
     # 🔮 예언자 — 3분류 방향 적중률만 제공 (확률·Brier 없음 → Brier 기준 확인 불가 시 보류)
     pn, ppct = prophet_section.get("graded") or 0, prophet_section.get("pct")
@@ -2244,10 +2413,15 @@ def main():
         "generatedAt": generated_at.isoformat(timespec="seconds"),
         "generatedAtKst": generated_at.strftime("%Y-%m-%d %H:%M KST"),
         "baseline": {"pooledPct": baseline_pct, "pooled": overall_pooled,
+                     "h3Pct": overall_h3.get("pct"), "h5Pct": overall_h5.get("pct"),
+                     "h3": overall_h3, "h5": overall_h5,
                      "brierRandomBenchmark": 0.6667,
-                     "minSample": MIN_SAMPLE},
+                     "minSample": MIN_SAMPLE,
+                     "note": "기준선 pooledPct 는 3·5거래일 합산(표본 겹침) 참고값 — 3거래일·5거래일 성적은 각각 따로 봅니다."},
         "summary": {
             "h3": overall_h3, "h5": overall_h5, "pooled": overall_pooled,
+            "horizonNote": ("3거래일·5거래일은 같은 예측에서 나와 서로 겹칩니다 — 대표 성적은 3거래일, 5거래일은 별도 참고 열, "
+                            "합산(pooled)은 보조 표기입니다."),
             "gradedRows": overall_pooled["n"], "pendingRows": len(recent) - overall_pooled["n"],
             "totalRows": len(recent),
             "bestCombo": ({"id": best["id"], "label": best["label"], "pct": best["pooled"]["pct"],
@@ -2275,7 +2449,7 @@ def main():
         "rules": {
             "derivatives": deriv_section["scoringRule"],
             "prophet": prophet_section["gradingRule"],
-            "combos": f"파생 레이더 예측 레코드에 기록일 기준 크래시 위험지수(근사)·예언자 섹터 기상(기록일 스냅샷)·옵션 벽·VIX·PCR·확률을 붙여 조건별로 나눈 뒤, 3·5거래일 합산(종합) 적중률을 비교합니다. 채점 {MIN_SAMPLE}건 이상만 랭킹 자격을 주고, 그 미만은 '표본 축적 중'으로 표시합니다. ⚠️ 저신뢰 배지는 2026-12-27 백테스트에서 하드 제외 근거가 약했던 조합(크래시 35 이상·VIX 백워데이션·VIX 20 이상·예측 혼조 근접)에 붙는 참고 표시이고, 고확신/저확신은 표시 박스확률 40% 기준 2단 표시(전진 검증용, 집계 제외 아님)입니다.",
+            "combos": f"파생 레이더 예측 레코드에 기록일 기준 크래시 위험지수(근사)·예언자 섹터 기상(기록일 스냅샷)·옵션 벽·VIX·PCR·확률을 붙여 조건별로 나눈 뒤, 3·5거래일 합산(종합) 적중률을 비교합니다. 종합(pooled)은 같은 예측의 3·5거래일 채점을 합산한 참고값(표본 겹침)이고, 표의 3거래일·5거래일 열이 각 호라이즌 별도 성적입니다. 채점 {MIN_SAMPLE}건 이상만 랭킹 자격을 주고, 그 미만은 '표본 축적 중'으로 표시합니다. ⚠️ 저신뢰 배지는 2026-12-27 백테스트에서 하드 제외 근거가 약했던 조합(크래시 35 이상·VIX 백워데이션·VIX 20 이상·예측 혼조 근접)에 붙는 참고 표시이고, 고확신/저확신은 표시 박스확률 40% 기준 2단 표시(전진 검증용, 집계 제외 아님)입니다.",
             "crash": crash_section["formulaNote"],
             "quant": quant_section["note"],
             "mnav": mnav_section["note"],

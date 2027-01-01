@@ -158,9 +158,9 @@
       '  <div class="hero-sub">' + h5.hits + '/' + h5.n + ' 적중 · Brier ' + num(h5.meanBrier, 4) + '</div>',
       '</div>',
       '<div class="hero-stat">',
-      '  <div class="hero-lbl">전체 종합 <span class="dim">(3·5일 합산)</span></div>',
+      '  <div class="hero-lbl">전체 종합 <span class="dim">(3·5일 합산 · 참고)</span></div>',
       '  <div class="hero-num">' + pct(po.pct) + '</div>',
-      '  <div class="hero-sub">' + po.hits + '/' + po.n + ' · 평균 Brier ' + num(po.meanBrier, 4) + '</div>',
+      '  <div class="hero-sub">' + po.hits + '/' + po.n + ' · 표본 겹침 · 평균 Brier ' + num(po.meanBrier, 4) + '</div>',
       '</div>'
     ].join('');
 
@@ -169,14 +169,21 @@
     let brierLine = '';
     if (brier != null) {
       brierLine = brier > bench
-        ? '평균 Brier <b>' + num(brier, 4) + '</b>은 3분류 균등 추측 기준(<b>' + num(bench, 3) + '</b>, 낮을수록 좋음)보다 아직 조금 높습니다 — 확률값 자체의 보정은 더 지켜볼 구간이에요.'
-        : '평균 Brier <b>' + num(brier, 4) + '</b>은 3분류 균등 추측 기준(<b>' + num(bench, 3) + '</b>, 낮을수록 좋음)보다 낮아 확률 보정이 작동하고 있습니다.';
+        ? '전체 합산 평균 Brier <b>' + num(brier, 4) + '</b>은 3분류 균등 추측 기준(<b>' + num(bench, 3) + '</b>, 낮을수록 좋음)보다 아직 조금 높습니다 — 확률값 자체의 보정은 더 지켜볼 구간이에요.'
+        : '전체 합산 평균 Brier <b>' + num(brier, 4) + '</b>은 3분류 균등 추측 기준(<b>' + num(bench, 3) + '</b>, 낮을수록 좋음)보다 낮지만 균등 추측은 약한 기준입니다 — 실제 기준은 아래 기저율(항상 박스) 기준선입니다.';
     }
     const best = s.bestCombo;
     const bestLine = best
       ? ' 현재 가장 강한 조합은 <b>' + esc(best.label) + '</b> — 종합 <b class="good">' + pct(best.pct) + '</b> (' + best.hits + '/' + best.n + ', 기준선 대비 ' + signed(best.liftPp, 1) + '%p).'
       : '';
-    $('#heroNote').innerHTML = '기준선(전체 종합) <b>' + pct(base) + '</b> · 파생 레이더 예측 <b>' + dr.totalRecords + '</b>건 중 <b>' + dr.gradedPredictions + '</b>건 채점 완료.' + bestLine + '<br>' + brierLine;
+    const sk = dr.skill || {};
+    const skOk = !!(sk.h3 && sk.h5 && sk.h3.alwaysBox && sk.h5.alwaysBox);
+    const baseLine = skOk
+      ? '기저율 기준선(항상 박스만 예측): 3거래일 <b>' + pct(sk.h3.alwaysBox.alwaysBoxPct) + '</b> · Brier <b>' + num(sk.h3.alwaysBox.baseRateBrier, 4) + '</b> / 5거래일 <b>' + pct(sk.h5.alwaysBox.alwaysBoxPct) + '</b> · Brier <b>' + num(sk.h5.alwaysBox.baseRateBrier, 4) + '</b>' +
+        ' — 모델 Brier 우위(기저율−모델) 3일 <b class="' + (sk.h3.brierDelta > 0 ? 'good' : 'neg') + '">' + signed(sk.h3.brierDelta, 4) + '</b> (BSS ' + signed(sk.h3.bss == null ? null : sk.h3.bss * 100, 2) + '%) · 5일 <b class="' + (sk.h5.brierDelta > 0 ? 'good' : 'neg') + '">' + signed(sk.h5.brierDelta, 4) + '</b> (BSS ' + signed(sk.h5.bss == null ? null : sk.h5.bss * 100, 2) + '%)' +
+        (sk.h5.brierDelta < 0 ? ' — 5거래일 확률은 기저율보다 <b class="neg">못합니다</b>.' : '')
+      : '';
+    $('#heroNote').innerHTML = '기준선(전체 종합) <b>' + pct(base) + '</b> · 파생 레이더 예측 <b>' + dr.totalRecords + '</b>건 중 <b>' + dr.gradedPredictions + '</b>건 채점 완료.' + bestLine + '<br>' + brierLine + (baseLine ? '<br>' + baseLine : '') + (s.horizonNote ? '<br>' + esc(s.horizonNote) : '');
 
     const cr = d.apps.crash;
     const pr = d.apps.prophet;
@@ -201,10 +208,13 @@
       '  <div class="hbar"><span>3일</span><div class="bar-track"><div class="bar-fill" style="width:' + (h3.pct || 0) + '%"></div></div><span>' + pct(h3.pct) + '</span></div>',
       '  <div class="hbar"><span>5일</span><div class="bar-track"><div class="bar-fill accent" style="width:' + (h5.pct || 0) + '%"></div></div><span>' + pct(h5.pct) + '</span></div>',
       '  <div class="bar-cap"><span>Brier 3일 ' + num(h3.meanBrier, 3) + ' · 5일 ' + num(h5.meanBrier, 3) + '</span><span>기준 ' + pct(base) + '</span></div>',
+      (skOk ? '  <div class="bar-cap"><span>기저율 기준선(항상 박스) 3일 ' + pct(sk.h3.alwaysBox.alwaysBoxPct) + ' · Brier ' + num(sk.h3.alwaysBox.baseRateBrier, 3) + ' / 5일 ' + pct(sk.h5.alwaysBox.alwaysBoxPct) + ' · Brier ' + num(sk.h5.alwaysBox.baseRateBrier, 3) + '</span><span>모델 Brier 우위 ' + signed(sk.h3.brierDelta, 4) + ' / ' + signed(sk.h5.brierDelta, 4) + '</span></div>' : ''),
       '  <div class="app-facts">',
       '    <span class="fact">예측 ' + dr.totalRecords + '건</span><span class="fact">채점 ' + dr.gradedPredictions + '건</span><span class="fact">대기 ' + dr.pendingPredictions + '건</span>',
       drKr && drKr.h3.n ? '    <span class="fact">🇰🇷 3일 ' + pct(drKr.h3.pct) + '</span>' : '',
       drUs && drUs.h3.n ? '    <span class="fact">🇺🇸 3일 ' + pct(drUs.h3.pct) + '</span>' : '',
+      (dr.byOrigin && dr.byOrigin.measured ? '    <span class="fact">실측 ' + comma(dr.byOrigin.measured.records) + '건 · 3일 ' + pct((dr.byOrigin.measured.h3 || {}).pct) + ' · 5일 ' + pct((dr.byOrigin.measured.h5 || {}).pct) + '</span>' : ''),
+      (dr.byOrigin && dr.byOrigin.backfill ? '    <span class="fact">백필 ' + comma(dr.byOrigin.backfill.records) + '건 · 3일 ' + pct((dr.byOrigin.backfill.h3 || {}).pct) + ' · 5일 ' + pct((dr.byOrigin.backfill.h5 || {}).pct) + '</span>' : ''),
       '  </div>',
       '</div>',
 
@@ -223,8 +233,10 @@
       '    <span class="fact">▲ 상향 ' + (dir['상향'] || 0) + '</span><span class="fact">▬ 보합 ' + (dir['보합'] || 0) + '</span><span class="fact">▼ 하향 ' + (dir['하향'] || 0) + '</span>',
       '    <span class="fact">☀️ 맑음 ' + pr.sunnyCount + '섹터</span><span class="fact">🌧️ 흐림 ' + pr.cloudyCount + '섹터</span>',
       (pr.divergence ? '    <span class="fact">🟢 매집 의심 ' + ((pr.divergence.accumulation || {}).tracked || 0) + '</span><span class="fact">🔴 물량 소화 ' + ((pr.divergence.distribution || {}).tracked || 0) + '</span>' : ''),
+      (pr.gradedDays ? '    <span class="fact">실제 채점일 ' + pr.gradedDays + '일 · 독립 창 약 ' + pr.independentWindows + '개(창 겹침)</span>' : ''),
       '  </div>',
-      '  <div class="bar-cap"><span>방향 채점: 기록 후 3거래일 가격 ±1% 기준</span></div>',
+      '  <div class="bar-cap"><span>방향 채점: 기록 후 3거래일 가격 ±1% 기준' + (pr.altBoundary && pr.altBoundary.graded ? ' · 예언자 자체 경계 ±' + pr.altBoundary.bandPct + '% 적용 시 ' + pct(pr.altBoundary.pct) + ' (' + pr.altBoundary.hits + '/' + pr.altBoundary.graded + ')' : '') + '</span></div>',
+      (pr.boundaryNote ? '  <div class="bar-cap"><span>' + esc(pr.boundaryNote) + '</span></div>' : ''),
       '</div>',
 
       /* 크래시 레이더 */
@@ -268,7 +280,7 @@
     const d = state.data;
     const base = d.baseline.pooledPct;
     const minN = d.baseline.minSample || 10;
-    $('#comboLead').innerHTML = '기준선은 <b>전체 종합 ' + pct(base) + '</b> (' + d.baseline.pooled.hits + '/' + d.baseline.pooled.n + '). 조합이 기준선보다 높으면 <b class="good">▲</b>, 낮으면 <b class="neg">▼</b>로 표시합니다. 채점 <b>' + minN + '건</b> 이상만 랭킹 자격을 주고, 그 미만은 <b class="warn">표본 축적 중</b>으로 솔직하게 남깁니다. 하드 제외 근거가 약한 조합에는 <b class="warn">⚠️ 저신뢰</b> 참고 배지, 표시 박스확률 <b>{40}%</b> 기준 확신도 2단(<b class="good">고확신</b>/<b>저확신</b>)은 별도 누적 줄로 표시합니다.'.replace('{40}', CONF_BOX_HIGH);
+    $('#comboLead').innerHTML = '기준선은 <b>전체 종합 ' + pct(base) + '</b> (' + d.baseline.pooled.hits + '/' + d.baseline.pooled.n + '). 조합이 기준선보다 높으면 <b class="good">▲</b>, 낮으면 <b class="neg">▼</b>로 표시합니다. 채점 <b>' + minN + '건</b> 이상만 랭킹 자격을 주고, 그 미만은 <b class="warn">표본 축적 중</b>으로 솔직하게 남깁니다. 하드 제외 근거가 약한 조합에는 <b class="warn">⚠️ 저신뢰</b> 참고 배지, 표시 박스확률 <b>{40}%</b> 기준 확신도 2단(<b class="good">고확신</b>/<b>저확신</b>)은 별도 누적 줄로 표시합니다. 표의 <b>3거래일</b>·<b>5거래일</b> 열이 각 호라이즌 성적이고, 종합(pooled)은 3·5거래일을 합산한 참고값입니다(같은 예측이라 표본 겹침).'.replace('{40}', CONF_BOX_HIGH);
 
     const counts = {};
     d.combos.forEach((c) => { counts[c.group] = (counts[c.group] || 0) + 1; });
@@ -1113,7 +1125,7 @@
     }).join('');
 
     $('#compareNote').innerHTML = '※ 단일 = 조건 1개, 결합 = 조건 2·3개 교차(📡 파생 레이더 · 🛡️ 크래시 레이더 · 🔮 예언자 섹터 기상 · 옵션 벽 · 🧩 미니앱 4종). 채점 ' +
-      esc(d.baseline.minSample || 10) + '건 이상만 진한 막대, 미만은 빗금(참고용)입니다. 세부 표는 ② 신호 조합 랭킹에 있습니다.';
+      esc(d.baseline.minSample || 10) + '건 이상만 진한 막대, 미만은 빗금(참고용)입니다. 세부 표는 ② 신호 조합 랭킹에 있습니다. 막대 길이와 기준선은 3·5거래일 합산(참고) 기준이고, 신호별 3일·5일 성적은 출처 줄의 괄호를 보세요.';
   }
 
   /* ---------------- render all ---------------- */
