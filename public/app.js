@@ -237,6 +237,7 @@
       '  </div>',
       '  <div class="bar-cap"><span>방향 채점: 기록 후 3거래일 가격 ±1% 기준' + (pr.altBoundary && pr.altBoundary.graded ? ' · 예언자 자체 경계 ±' + pr.altBoundary.bandPct + '% 적용 시 ' + pct(pr.altBoundary.pct) + ' (' + pr.altBoundary.hits + '/' + pr.altBoundary.graded + ')' : '') + '</span></div>',
       (pr.boundaryNote ? '  <div class="bar-cap"><span>' + esc(pr.boundaryNote) + '</span></div>' : ''),
+      (pr.alwaysNeutral && pr.alwaysNeutral.n ? '  <div class="bar-cap"><span>기저율 기준선(항상 보합): ' + pct(pr.alwaysNeutral.pct) + ' (' + pr.alwaysNeutral.hits + '/' + pr.alwaysNeutral.n + ') · 모델 ' + pct(pr.pct) + ' → 차이 ' + signed(pr.alwaysNeutral.pctDelta, 1) + '%p</span></div>' : ''),
       '</div>',
 
       /* 크래시 레이더 */

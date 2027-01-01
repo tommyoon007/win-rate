@@ -599,6 +599,12 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
             alt_hits += 1 if ret_ <= -ALT_BOUNDARY_PCT else 0
         else:
             alt_hits += 1 if abs(ret_) < ALT_BOUNDARY_PCT else 0
+    # 2027-01-01 알파팀 2단계(G3): 방향 라벨에도 기저율 기준선 — "항상 보합"만 찍었을 때의 적중률(같은 ±1.0% 밴드)
+    neutral_hits = sum(1 for x in alt_graded if abs(float(x["retPct"])) < NEUTRAL_BAND_PCT)
+    always_neutral = {"n": len(alt_graded), "hits": neutral_hits, "pct": pct_of(neutral_hits, len(alt_graded)),
+                      "pctDelta": (r((pct_of(hits, len(graded)) or 0.0) - (pct_of(neutral_hits, len(alt_graded)) or 0.0), 1)
+                                   if alt_graded else None),
+                      "note": "같은 ±1.0% 밴드에서 '항상 보합'만 예측했을 때의 적중률(|수익률| < 1.0%) — 방향 적중률은 이보다 높아야 기저율 우위가 있습니다"}
     sunny = [s for s in sectors if (s.get("weather") or 0) >= 61]
     cloudy = [s for s in sectors if s.get("weather") is not None and s["weather"] <= 40]
 
@@ -645,6 +651,7 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
         "altBoundary": {"bandPct": ALT_BOUNDARY_PCT, "graded": len(alt_graded), "hits": alt_hits,
                         "pct": pct_of(alt_hits, len(alt_graded)),
                         "note": "같은 3거래일 수익률에 예언자 자체 경계 ±0.5%를 적용한 보조 적중률 — 공식 채점(±1.0%)은 그대로"},
+        "alwaysNeutral": always_neutral,
         "rebaseNote": ("대표 ETF 가 교체된 섹터는 두 스냅샷의 symbol 이 다르면 새 ETF 의 실측 종가 시계열"
                        "(charts.json)로 과거 기준가를 다시 잡아 수익률을 계산하고, 시계열을 구할 수 없으면 "
                        "가짜 수익률로 채점하지 않고 excluded_rebase 로 제외합니다."),
@@ -661,7 +668,7 @@ def build_prophet_section(sectors_doc, history_doc, charts_doc=None):
         "sunnySectors": [{"id": s["id"], "name": s["name"], "icon": s["icon"], "weather": s["weather"]} for s in sunny],
         "sectors": sectors,
         "divergence": div_payload,
-        "gradingRule": f"예언자 forecast_history.json 의 일일 스냅샷을 {PROPHET_HORIZON}거래일 뒤(기록일 data_asof 기준 거래일 {PROPHET_HORIZON}일 뒤 날짜의 스냅샷)와 비교 — 상향은 +{NEUTRAL_BAND_PCT}% 이상, 하향은 −{NEUTRAL_BAND_PCT}% 이하, 보합은 그 안이면 적중. 누적 건수 = 스냅샷 일수 × {len(sectors)}섹터. ⚠️ 예언자 화면의 상향/하향은 3개월 기대수익률 ±0.5% 기준이고 이 채점은 3거래일 실현 수익률 ±1.0% 기준이라 시간축·경계가 다릅니다(단기 방향 참고용) — 같은 3거래일 수익률에 ±0.5%를 적용한 보조 적중률도 함께 표시합니다. n건은 고유 채점일 {len(graded_asof)}일에서 나와 {PROPHET_HORIZON}거래일 창이 겹칩니다(독립 창 약 {independent_windows}개).",
+        "gradingRule": f"예언자 forecast_history.json 의 일일 스냅샷을 {PROPHET_HORIZON}거래일 뒤(기록일 data_asof 기준 거래일 {PROPHET_HORIZON}일 뒤 날짜의 스냅샷)와 비교 — 상향은 +{NEUTRAL_BAND_PCT}% 이상, 하향은 −{NEUTRAL_BAND_PCT}% 이하, 보합은 그 안이면 적중. 누적 건수 = 스냅샷 일수 × {len(sectors)}섹터. ⚠️ 예언자 화면의 상향/하향은 3개월 기대수익률 ±0.5% 기준이고 이 채점은 3거래일 실현 수익률 ±1.0% 기준이라 시간축·경계가 다릅니다(단기 방향 참고용) — 같은 3거래일 수익률에 ±0.5%를 적용한 보조 적중률과, 같은 ±1.0% 밴드에서 '항상 보합'만 찍는 기저율 기준선 적중률도 함께 표시합니다. n건은 고유 채점일 {len(graded_asof)}일에서 나와 {PROPHET_HORIZON}거래일 창이 겹칩니다(독립 창 약 {independent_windows}개).",
         "note": ("아직 스냅샷이 1일분뿐이라 방향 채점 표본이 쌓이는 중입니다." if len(records) < PROPHET_HORIZON + 1 else None),
     }
     return payload, rows, weather_by_date, divergence_by_date
